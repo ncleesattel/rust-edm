@@ -1,0 +1,236 @@
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+#[derive(Clone, Debug)]
+pub struct LinkTarget {
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ScDocument {
+    pub part_number: Option<String>,
+    pub revision: Option<String>,
+    pub description: Option<String>,
+    pub bom: Vec<super::model::BomEntry>,
+}
+
+#[derive(Deserialize, Default)]
+struct Document {
+    #[serde(default)]
+    metadata: Metadata,
+    #[serde(default)]
+    links: BTreeMap<String, Link>,
+    #[serde(default)]
+    occurrences: Vec<Occurrence>,
+    #[serde(default)]
+    features: Vec<Feature>,
+}
+
+#[derive(Deserialize, Default)]
+struct Metadata {
+    part_number: Option<String>,
+    revision: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct Link {
+    path: Option<String>,
+    file: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct Occurrence {
+    component: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct Feature {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    file: Option<String>,
+}
+
+pub fn read_sc(path: impl AsRef<Path>) -> Result<ScDocument> {
+    let file = File::open(path.as_ref())
+        .with_context(|| format!("opening {}", path.as_ref().display()))?;
+    let mut archive = ZipArchive::new(file).context("reading SolidCraft archive")?;
+    let mut document_file = archive
+        .by_name("document.json")
+        .context("SolidCraft archive has no document.json")?;
+    let mut contents = String::new();
+    document_file.read_to_string(&mut contents)?;
+    let document: Document =
+        serde_json::from_str(&contents).context("parsing SolidCraft document.json")?;
+    let mut quantities = BTreeMap::<String, u32>::new();
+    let mut count_file = |file_name: &str| {
+        if let Some(number) = part_number_from_path(file_name) {
+            *quantities.entry(number).or_default() += 1;
+        }
+    };
+    for occurrence in document.occurrences {
+        if let Some(component) = occurrence.component {
+            let component = match component {
+                serde_json::Value::String(value) => value,
+                serde_json::Value::Number(value) => value.to_string(),
+                _ => continue,
+            };
+            if let Some(link) = document.links.get(&component) {
+                if let Some(path) = link.path.as_deref().or(link.file.as_deref()) {
+                    count_file(path);
+                }
+            } else {
+                count_file(&component);
+            }
+        }
+    }
+    drop(count_file);
+    if quantities.is_empty() {
+        for feature in &document.features {
+            if feature.kind.as_deref() == Some("import") {
+                if let Some(path) = &feature.file {
+                    if let Some(number) = part_number_from_path(path) {
+                        *quantities.entry(number).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(ScDocument {
+        part_number: document.metadata.part_number,
+        revision: document.metadata.revision,
+        description: document.metadata.description,
+        bom: quantities
+            .into_iter()
+            .map(|(number, qty)| super::model::BomEntry { number, qty })
+            .collect(),
+    })
+}
+
+pub fn rewrite_links(
+    path: impl AsRef<Path>,
+    targets: &BTreeMap<String, LinkTarget>,
+) -> Result<usize> {
+    let path = path.as_ref();
+    let file = File::open(path)?;
+    let mut archive = ZipArchive::new(file).context("reading SolidCraft archive")?;
+    let mut entries = Vec::new();
+    let mut rewritten = 0;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let name = entry.name().to_owned();
+        let is_dir = entry.is_dir();
+        let compression = entry.compression();
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content)?;
+        if name == "document.json" {
+            let mut document: serde_json::Value = serde_json::from_slice(&content)?;
+            if let Some(links) = document
+                .get_mut("links")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                for link in links.values_mut() {
+                    let old_path = link
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| link.get("file").and_then(serde_json::Value::as_str));
+                    let Some(number) = old_path.and_then(part_number_from_path) else {
+                        continue;
+                    };
+                    let Some(target) = targets.get(&number) else {
+                        continue;
+                    };
+                    let Some(link) = link.as_object_mut() else {
+                        continue;
+                    };
+                    link.insert("path".to_owned(), target.path.clone().into());
+                    link.insert("file_sha256".to_owned(), target.sha256.clone().into());
+                    rewritten += 1;
+                }
+            }
+            content = serde_json::to_vec(&document)?;
+        }
+        entries.push((name, content, compression, is_dir));
+    }
+    if rewritten == 0 {
+        return Ok(0);
+    }
+    let temporary = path.with_extension("sc-link-rewrite.tmp");
+    let mut writer = ZipWriter::new(File::create(&temporary)?);
+    for (name, content, compression, is_dir) in entries {
+        let options = SimpleFileOptions::default().compression_method(compression);
+        if is_dir {
+            writer.add_directory(name, options)?;
+        } else {
+            writer.start_file(name, options)?;
+            writer.write_all(&content)?;
+        }
+    }
+    writer.finish()?;
+    fs::rename(temporary, path)?;
+    Ok(rewritten)
+}
+
+fn part_number_from_path(value: &str) -> Option<String> {
+    for component in Path::new(value).components().rev() {
+        let value = component.as_os_str().to_str()?;
+        let candidate = value.split('_').next()?;
+        if let Some((prefix, digits)) = candidate.split_once('-') {
+            if prefix.len() >= 2
+                && prefix.chars().all(|c| c.is_ascii_alphabetic())
+                && !digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit())
+            {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::File, io::Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    use super::*;
+
+    #[test]
+    fn reads_metadata_and_counts_assembly_occurrences() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("assembly.sc");
+        let file = File::create(&path)?;
+        let mut archive = ZipWriter::new(file);
+        archive.start_file("document.json", SimpleFileOptions::default())?;
+        archive.write_all(br#"{"metadata":{"part_number":"TEL-1000","revision":"A.1"},"links":{"1":{"path":"../../TEL-0001/A.1/model.sc"}},"occurrences":[{"component":1},{"component":1}]}"#)?;
+        archive.finish()?;
+        let doc = read_sc(&path)?;
+        assert_eq!(doc.part_number.as_deref(), Some("TEL-1000"));
+        assert_eq!(
+            doc.bom,
+            vec![super::super::model::BomEntry {
+                number: "TEL-0001".to_owned(),
+                qty: 2
+            }]
+        );
+        let targets = BTreeMap::from([(
+            "TEL-0001".to_owned(),
+            LinkTarget {
+                path: "TEL-0001_tube.sc".to_owned(),
+                sha256: "abc123".to_owned(),
+            },
+        )]);
+        assert_eq!(rewrite_links(&path, &targets)?, 1);
+        assert_eq!(read_sc(path)?.bom, doc.bom);
+        Ok(())
+    }
+}
