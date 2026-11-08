@@ -3,14 +3,17 @@ use std::{path::PathBuf, process};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use rust_edm::core::{
-    PartKind, Vault, VaultConfig,
+    PartKind, Project, ProjectConfig,
     demo::create_telescope_demo,
     solidcraft::generate_previews,
     workspace::{checkin, checkout, save_baseline, status},
 };
 
 #[derive(Parser)]
-#[command(name = "edm", about = "File-based SolidCraft engineering data manager")]
+#[command(
+    name = "edm",
+    about = "File-based SolidCraft engineering data manager (projects are plain folders)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -18,15 +21,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create a new project in a new or empty folder
+    #[command(visible_alias = "create")]
     Init {
-        vault: PathBuf,
-        #[arg(long, default_value = "EDM Vault")]
+        project: PathBuf,
+        #[arg(long, default_value = "EDM Project")]
         name: String,
         #[arg(long, default_value = "TEL")]
         prefix: String,
+        #[arg(long, default_value_t = 4)]
+        digits: usize,
+        #[arg(long, default_value = "solidcraft-cli")]
+        solidcraft: String,
     },
     New {
-        vault: PathBuf,
+        project: PathBuf,
         name: String,
         #[arg(long, value_enum, default_value_t = Kind::Part)]
         kind: Kind,
@@ -38,55 +47,55 @@ enum Command {
         files: Vec<PathBuf>,
     },
     Add {
-        vault: PathBuf,
+        project: PathBuf,
         number: String,
         files: Vec<PathBuf>,
     },
     Revise {
-        vault: PathBuf,
+        project: PathBuf,
         number: String,
         #[arg(long, default_value = "")]
         comment: String,
     },
     Release {
-        vault: PathBuf,
+        project: PathBuf,
         number: String,
         revision: String,
     },
     List {
-        vault: PathBuf,
+        project: PathBuf,
     },
     Show {
-        vault: PathBuf,
+        project: PathBuf,
         number: String,
     },
     Checkout {
-        vault: PathBuf,
+        project: PathBuf,
         number: String,
         workspace: PathBuf,
         #[arg(long, default_value = "latest")]
         config: String,
     },
     Checkin {
-        vault: PathBuf,
+        project: PathBuf,
         workspace: PathBuf,
     },
     Status {
         workspace: PathBuf,
     },
     Baseline {
-        vault: PathBuf,
+        project: PathBuf,
         name: String,
         workspace: PathBuf,
     },
     Preview {
-        vault: PathBuf,
+        project: PathBuf,
         number: String,
         #[arg(long)]
         revision: Option<String>,
     },
     Demo {
-        vault: PathBuf,
+        project: PathBuf,
     },
 }
 
@@ -106,62 +115,65 @@ fn main() {
 fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Init {
-            vault,
+            project,
             name,
             prefix,
+            digits,
+            solidcraft,
         } => {
-            let config = VaultConfig {
+            let config = ProjectConfig {
                 name,
                 number_prefix: prefix,
-                ..VaultConfig::default()
+                number_digits: digits,
+                solidcraft_cli: solidcraft,
             };
-            Vault::initialize(&vault, config)?;
-            println!("Initialized vault at {}", vault.display());
+            Project::initialize(&project, config)?;
+            println!("Initialized project at {}", project.display());
         }
         Command::New {
-            vault,
+            project,
             name,
             kind,
             stem,
             description,
             files,
         } => {
-            let vault = Vault::open(vault)?;
+            let project = Project::open(project)?;
             let kind = match kind {
                 Kind::Part => PartKind::Part,
                 Kind::Assembly => PartKind::Assembly,
             };
-            let part = vault.create_part(&name, kind, &stem, &description, &files)?;
+            let part = project.create_part(&name, kind, &stem, &description, &files)?;
             println!("Created {} {} at revision A.1", part.number, part.name);
         }
         Command::Add {
-            vault,
+            project,
             number,
             files,
         } => {
-            let revision = Vault::open(vault)?.add_files(&number, &files)?;
+            let revision = Project::open(project)?.add_files(&number, &files)?;
             println!("Updated {} {}", number, revision.id);
         }
         Command::Revise {
-            vault,
+            project,
             number,
             comment,
         } => {
-            let revision = Vault::open(vault)?.revise(&number, &comment)?;
+            let revision = Project::open(project)?.revise(&number, &comment)?;
             println!("Started {} {}", number, revision.id);
         }
         Command::Release {
-            vault,
+            project,
             number,
             revision,
         } => {
-            let revision = Vault::open(vault)?.release(&number, &revision)?;
+            let revision = Project::open(project)?.release(&number, &revision)?;
             println!("Released {} {}", number, revision.id);
         }
-        Command::List { vault } => {
-            let vault = Vault::open(vault)?;
-            for part in vault.list_parts()? {
-                let revision = vault.latest_revision(&part.number)?;
+        Command::List { project } => {
+            let project = Project::open(project)?;
+            for part in project.list_parts()? {
+                let revision = project.latest_revision(&part.number)?;
                 println!(
                     "{}  {}  {} {}",
                     part.number,
@@ -171,14 +183,14 @@ fn run() -> Result<()> {
                 );
             }
         }
-        Command::Show { vault, number } => {
-            let vault = Vault::open(vault)?;
-            let part = vault.part(&number)?;
+        Command::Show { project, number } => {
+            let project = Project::open(project)?;
+            let part = project.part(&number)?;
             println!(
                 "{} — {} ({:?})\n{}",
                 part.number, part.name, part.kind, part.description
             );
-            for revision in vault.revisions(&number)? {
+            for revision in project.revisions(&number)? {
                 println!(
                     "  {} {:?}  {} file(s)  {}",
                     revision.id,
@@ -192,20 +204,20 @@ fn run() -> Result<()> {
             }
         }
         Command::Checkout {
-            vault,
+            project,
             number,
             workspace,
             config,
         } => {
-            let manifest = checkout(&Vault::open(vault)?, &number, &workspace, &config)?;
+            let manifest = checkout(&Project::open(project)?, &number, &workspace, &config)?;
             println!(
                 "Checked out {} part(s) into {}",
                 manifest.entries.len(),
                 workspace.display()
             );
         }
-        Command::Checkin { vault, workspace } => {
-            let revisions = checkin(&Vault::open(vault)?, &workspace)?;
+        Command::Checkin { project, workspace } => {
+            let revisions = checkin(&Project::open(project)?, &workspace)?;
             for revision in revisions {
                 println!("Checked in {}", revision.id);
             }
@@ -221,11 +233,11 @@ fn run() -> Result<()> {
             }
         }
         Command::Baseline {
-            vault,
+            project,
             name,
             workspace,
         } => {
-            let baseline = save_baseline(&Vault::open(vault)?, &name, workspace)?;
+            let baseline = save_baseline(&Project::open(project)?, &name, workspace)?;
             println!(
                 "Saved baseline {} with {} part(s)",
                 baseline.name,
@@ -233,26 +245,26 @@ fn run() -> Result<()> {
             );
         }
         Command::Preview {
-            vault,
+            project,
             number,
             revision,
         } => {
-            let vault = Vault::open(vault)?;
+            let project = Project::open(project)?;
             let revision = match revision {
-                Some(revision) => vault.revision(&number, &revision)?,
-                None => vault.latest_revision(&number)?,
+                Some(revision) => project.revision(&number, &revision)?,
+                None => project.latest_revision(&number)?,
             };
-            let dir = vault.revision_dir(&number, &revision.id);
+            let dir = project.revision_dir(&number, &revision.id);
             let model = revision
                 .files
                 .iter()
                 .find(|f| f.name.ends_with(".sc"))
                 .context("revision has no .sc model")?;
-            generate_previews(&vault.config.solidcraft_cli, dir.join(&model.name), &dir)?;
+            generate_previews(&project.config.solidcraft_cli, dir.join(&model.name), &dir)?;
             println!("Generated previews in {}", dir.display());
         }
-        Command::Demo { vault } => {
-            let parts = create_telescope_demo(&Vault::open(vault)?)?;
+        Command::Demo { project } => {
+            let parts = create_telescope_demo(&Project::open(project)?)?;
             println!("Created telescope demo with {} parts:", parts.len());
             for part in parts {
                 println!("  {}  {}", part.number, part.name);

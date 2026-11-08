@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct VaultConfig {
+pub struct ProjectConfig {
     pub name: String,
     pub number_prefix: String,
     pub number_digits: usize,
@@ -9,10 +9,10 @@ pub struct VaultConfig {
     pub solidcraft_cli: String,
 }
 
-impl Default for VaultConfig {
+impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
-            name: "EDM Vault".to_owned(),
+            name: "EDM Project".to_owned(),
             number_prefix: "TEL".to_owned(),
             number_digits: 4,
             solidcraft_cli: "solidcraft-cli".to_owned(),

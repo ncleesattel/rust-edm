@@ -4,12 +4,12 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use super::solidcraft::run_script;
-use super::{Part, PartKind, Vault};
+use super::{Part, PartKind, Project};
 
-pub fn create_telescope_demo(vault: &Vault) -> Result<Vec<Part>> {
+pub fn create_telescope_demo(project: &Project) -> Result<Vec<Part>> {
     ensure!(
-        vault.list_parts()?.is_empty(),
-        "the telescope demo requires an empty vault"
+        project.list_parts()?.is_empty(),
+        "the telescope demo requires an empty project"
     );
     let staging = tempfile::tempdir()?;
     let mut created = Vec::new();
@@ -52,18 +52,18 @@ pub fn create_telescope_demo(vault: &Vault) -> Result<Vec<Part>> {
     ];
 
     for (name, slug, geometry) in geometries {
-        let number = vault.next_part_number()?;
+        let number = project.next_part_number()?;
         let output = staging.path().join(format!("{slug}.sc"));
         let script = json!({"commands":[geometry, metadata_command(&number, name)]});
         run_script(
-            &vault.config.solidcraft_cli,
+            &project.config.solidcraft_cli,
             staging.path(),
             &script,
             &output,
         )
         .with_context(|| format!("creating demo part {name}"))?;
         let stem = format!("{number}_{slug}");
-        let part = vault.create_part(
+        let part = project.create_part(
             name,
             PartKind::Part,
             &stem,
@@ -72,13 +72,13 @@ pub fn create_telescope_demo(vault: &Vault) -> Result<Vec<Part>> {
         )?;
         ensure!(
             part.number == number,
-            "vault numbering changed while creating the demo"
+            "project numbering changed while creating the demo"
         );
         created.push(part);
     }
 
-    let assembly_number = vault.next_part_number()?;
-    let assembly_dir = vault.revision_dir(&assembly_number, "A.1");
+    let assembly_number = project.next_part_number()?;
+    let assembly_dir = project.revision_dir(&assembly_number, "A.1");
     fs::create_dir_all(&assembly_dir)?;
     let mut assembly_commands = Vec::<Value>::new();
     let placements = [
@@ -102,7 +102,7 @@ pub fn create_telescope_demo(vault: &Vault) -> Result<Vec<Part>> {
         assembly_commands.push(json!({
             "command":"component.insert_design",
             "params":{
-                "path":vault.revision_dir(&part.number, "A.1").join("model.sc").canonicalize()?.to_string_lossy(),
+                "path":project.revision_dir(&part.number, "A.1").join("model.sc").canonicalize()?.to_string_lossy(),
                 "name":name,
                 "translate":translate,
             }
@@ -112,14 +112,14 @@ pub fn create_telescope_demo(vault: &Vault) -> Result<Vec<Part>> {
     let assembly_script = json!({"commands":assembly_commands});
     let assembly_source: PathBuf = staging.path().join("telescope_assembly.sc");
     run_script(
-        &vault.config.solidcraft_cli,
+        &project.config.solidcraft_cli,
         &assembly_dir,
         &assembly_script,
         &assembly_source,
     )
     .context("creating telescope assembly")?;
     let stem = format!("{assembly_number}_telescope_assembly");
-    let assembly = vault.create_part(
+    let assembly = project.create_part(
         "Telescope assembly",
         PartKind::Assembly,
         &stem,
@@ -128,11 +128,11 @@ pub fn create_telescope_demo(vault: &Vault) -> Result<Vec<Part>> {
     )?;
     ensure!(
         assembly.number == assembly_number,
-        "vault numbering changed while creating the assembly"
+        "project numbering changed while creating the assembly"
     );
     let mut link_targets = BTreeMap::new();
     for part in &created {
-        let revision = vault.latest_revision(&part.number)?;
+        let revision = project.latest_revision(&part.number)?;
         let model = revision
             .files
             .iter()
@@ -146,10 +146,12 @@ pub fn create_telescope_demo(vault: &Vault) -> Result<Vec<Part>> {
             },
         );
     }
-    let assembly_model = vault.revision_dir(&assembly.number, "A.1").join("model.sc");
+    let assembly_model = project
+        .revision_dir(&assembly.number, "A.1")
+        .join("model.sc");
     super::scfile::rewrite_links(&assembly_model, &link_targets)?;
-    let revision = vault.latest_revision(&assembly.number)?;
-    vault.update_revision(&assembly.number, &revision)?;
+    let revision = project.latest_revision(&assembly.number)?;
+    project.update_revision(&assembly.number, &revision)?;
     created.push(assembly);
     Ok(created)
 }
