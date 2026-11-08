@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-use super::solidcraft::run_script;
+use super::solidcraft::{metadata_command as revision_metadata, run_script};
 use super::{Part, PartKind, Project};
 
 pub fn create_telescope_demo(project: &Project) -> Result<Vec<Part>> {
@@ -157,8 +157,5 @@ pub fn create_telescope_demo(project: &Project) -> Result<Vec<Part>> {
 }
 
 fn metadata_command(number: &str, description: &str) -> Value {
-    json!({
-        "command":"document.metadata.set",
-        "params":{"values":{"part_number":number,"revision":"A.1","description":description}}
-    })
+    revision_metadata(number, "A.1", description)
 }

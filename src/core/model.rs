@@ -7,6 +7,8 @@ pub struct ProjectConfig {
     pub number_digits: usize,
     #[serde(default = "default_solidcraft_cli")]
     pub solidcraft_cli: String,
+    #[serde(default)]
+    pub solidcraft_app: String,
 }
 
 impl Default for ProjectConfig {
@@ -16,6 +18,7 @@ impl Default for ProjectConfig {
             number_prefix: "TEL".to_owned(),
             number_digits: 4,
             solidcraft_cli: "solidcraft-cli".to_owned(),
+            solidcraft_app: String::new(),
         }
     }
 }

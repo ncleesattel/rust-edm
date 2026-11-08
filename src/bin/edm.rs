@@ -5,8 +5,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rust_edm::core::{
     PartKind, Project, ProjectConfig,
     demo::create_telescope_demo,
-    solidcraft::generate_previews,
-    workspace::{checkin, checkout, save_baseline, status},
+    solidcraft::{detect_app, generate_previews, open_in_app, resolve_app},
+    workspace::{
+        add_to_workspace, checkin, checkout, default_view_dir, new_assembly, open_read_only_view,
+        read_manifest, save_baseline, status,
+    },
 };
 
 #[derive(Parser)]
@@ -33,6 +36,9 @@ enum Command {
         digits: usize,
         #[arg(long, default_value = "solidcraft-cli")]
         solidcraft: String,
+        /// SolidCraft desktop application; found through its .desktop entry when omitted
+        #[arg(long)]
+        solidcraft_app: Option<String>,
     },
     New {
         project: PathBuf,
@@ -76,6 +82,38 @@ enum Command {
         #[arg(long, default_value = "latest")]
         config: String,
     },
+    /// Add a part and its children to a workspace (created if needed) and lock them
+    AddToWorkspace {
+        project: PathBuf,
+        number: String,
+        workspace: PathBuf,
+        #[arg(long, default_value = "latest")]
+        config: String,
+    },
+    /// Create an assembly from parts, e.g. --part TEL-0001 --part TEL-0006:4
+    NewAssembly {
+        project: PathBuf,
+        name: String,
+        workspace: PathBuf,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long = "part")]
+        parts: Vec<String>,
+        /// Open the new assembly in SolidCraft
+        #[arg(long)]
+        open: bool,
+    },
+    /// Open a part in SolidCraft: the workspace copy when checked out, otherwise a read-only view
+    Open {
+        project: PathBuf,
+        number: String,
+        #[arg(long, default_value = "latest")]
+        config: String,
+        /// Only print the file that would be opened
+        #[arg(long)]
+        print: bool,
+    },
+    /// Check in all changed and new files of a workspace
     Checkin {
         project: PathBuf,
         workspace: PathBuf,
@@ -120,12 +158,14 @@ fn run() -> Result<()> {
             prefix,
             digits,
             solidcraft,
+            solidcraft_app,
         } => {
             let config = ProjectConfig {
                 name,
                 number_prefix: prefix,
                 number_digits: digits,
                 solidcraft_cli: solidcraft,
+                solidcraft_app: solidcraft_app.or_else(detect_app).unwrap_or_default(),
             };
             Project::initialize(&project, config)?;
             println!("Initialized project at {}", project.display());
@@ -216,8 +256,77 @@ fn run() -> Result<()> {
                 workspace.display()
             );
         }
+        Command::AddToWorkspace {
+            project,
+            number,
+            workspace,
+            config,
+        } => {
+            let manifest = add_to_workspace(&Project::open(project)?, &number, &workspace, &config)?;
+            println!(
+                "Workspace {} now holds {} part(s)",
+                workspace.display(),
+                manifest.entries.len()
+            );
+        }
+        Command::NewAssembly {
+            project,
+            name,
+            workspace,
+            description,
+            parts,
+            open,
+        } => {
+            let project = Project::open(project)?;
+            let mut components = Vec::new();
+            for item in parts {
+                let (number, qty) = match item.split_once(':') {
+                    Some((number, qty)) => (
+                        number.to_owned(),
+                        qty.parse().with_context(|| format!("invalid quantity in {item}"))?,
+                    ),
+                    None => (item, 1),
+                };
+                components.push((number, qty));
+            }
+            let (part, path) = new_assembly(&project, &name, &description, &components, &workspace)?;
+            println!("Created {} {} at {}", part.number, part.name, path.display());
+            if open {
+                open_in_app(&resolve_app(&project.config.solidcraft_app)?, &path)?;
+                println!("Opened in SolidCraft");
+            }
+        }
+        Command::Open {
+            project,
+            number,
+            config,
+            print,
+        } => {
+            let project = Project::open(project)?;
+            let path = match project.lock_owner(&number)? {
+                Some(workspace) => read_manifest(&workspace)?
+                    .model_path(&workspace, &number)
+                    .context("part is checked out but missing from its workspace")?,
+                None => open_read_only_view(
+                    &project,
+                    &number,
+                    &config,
+                    default_view_dir(&project, &number)?,
+                )?,
+            };
+            if print {
+                println!("{}", path.display());
+            } else {
+                open_in_app(&resolve_app(&project.config.solidcraft_app)?, &path)?;
+                println!("Opened {} in SolidCraft", path.display());
+            }
+        }
         Command::Checkin { project, workspace } => {
-            let revisions = checkin(&Project::open(project)?, &workspace)?;
+            let project = Project::open(project)?;
+            let revisions = checkin(&project, &workspace)?;
+            if revisions.is_empty() {
+                println!("Nothing to check in");
+            }
             for revision in revisions {
                 println!("Checked in {}", revision.id);
             }
@@ -225,7 +334,10 @@ fn run() -> Result<()> {
         Command::Status { workspace } => {
             let mut dirty = false;
             for (file, changed) in status(&workspace)? {
-                println!("{} {}", if changed { "modified" } else { "clean" }, file);
+                match file.strip_prefix("new:") {
+                    Some(name) => println!("new      {name}"),
+                    None => println!("{} {}", if changed { "modified" } else { "clean   " }, file),
+                }
                 dirty |= changed;
             }
             if !dirty {

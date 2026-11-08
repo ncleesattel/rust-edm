@@ -1,0 +1,773 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::model::{Part, PartKind, ProjectConfig, Revision, RevisionFile, RevisionState};
+
+const CONFIG_FILE: &str = "edm-project.toml";
+const LEGACY_CONFIG_FILE: &str = "edm-vault.toml";
+
+#[derive(Clone, Debug)]
+pub struct Project {
+    root: PathBuf,
+    pub config: ProjectConfig,
+}
+
+impl Project {
+    pub fn initialize(root: impl AsRef<Path>, config: ProjectConfig) -> Result<Self> {
+        let root = root.as_ref();
+        ensure!(
+            !Self::is_project(root),
+            "project already initialized at {}",
+            root.display()
+        );
+        ensure!(
+            !config.name.trim().is_empty(),
+            "project name cannot be empty"
+        );
+        ensure!(
+            !config.number_prefix.is_empty()
+                && config
+                    .number_prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric()),
+            "number prefix must be letters or digits"
+        );
+        ensure!(
+            (1..=9).contains(&config.number_digits),
+            "number digits must be between 1 and 9"
+        );
+        if root.exists() {
+            ensure!(
+                root.is_dir() && fs::read_dir(root)?.next().is_none(),
+                "{} is not an empty folder; choose a new or empty folder for the project",
+                root.display()
+            );
+        }
+        fs::create_dir_all(root.join("parts"))?;
+        fs::create_dir_all(root.join("baselines"))?;
+        let config_path = root.join(CONFIG_FILE);
+        write_toml(&config_path, &config)?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            config,
+        })
+    }
+
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let config_path =
+            if root.join(CONFIG_FILE).exists() || !root.join(LEGACY_CONFIG_FILE).exists() {
+                root.join(CONFIG_FILE)
+            } else {
+                root.join(LEGACY_CONFIG_FILE)
+            };
+        let config = read_toml(&config_path)
+            .with_context(|| format!("{} is not an EDM project folder", root.display()))?;
+        Ok(Self { root, config })
+    }
+
+    pub fn is_project(root: impl AsRef<Path>) -> bool {
+        let root = root.as_ref();
+        root.join(CONFIG_FILE).exists() || root.join(LEGACY_CONFIG_FILE).exists()
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn part_dir(&self, number: &str) -> PathBuf {
+        self.root.join("parts").join(number)
+    }
+
+    pub fn revision_dir(&self, number: &str, revision: &str) -> PathBuf {
+        self.part_dir(number).join(revision)
+    }
+
+    pub fn create_part(
+        &self,
+        name: &str,
+        kind: PartKind,
+        file_stem: &str,
+        description: &str,
+        sources: &[PathBuf],
+    ) -> Result<Part> {
+        ensure!(
+            sources.iter().any(|source| source
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sc"))),
+            "a SolidCraft .sc CAD model is required"
+        );
+        validate_sources(sources)?;
+        let part = self.register_part(name, kind, file_stem, description)?;
+        let number = part.number.clone();
+        let rev_dir = self.revision_dir(&number, "A.1");
+        fs::create_dir_all(&rev_dir)?;
+        let mut files = copy_sources(sources, &rev_dir)?;
+        let model_source = sources.iter().find(|source| {
+            source
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sc"))
+        });
+        let bom = model_source
+            .and_then(|source| super::scfile::read_sc(source).ok())
+            .map(|document| document.bom)
+            .unwrap_or_default();
+        if model_source.is_some() {
+            self.generate_revision_previews(&rev_dir, &mut files);
+        }
+        let revision = Revision {
+            id: "A.1".to_owned(),
+            state: RevisionState::InWork,
+            created: now(),
+            comment: "Initial revision".to_owned(),
+            files,
+            bom,
+        };
+        write_toml(&rev_dir.join("rev.toml"), &revision)?;
+        Ok(part)
+    }
+
+    /// Creates the part folder and `part.toml` with the next free number, but no revision yet.
+    /// The first check-in of its files creates revision A.1.
+    pub fn register_part(
+        &self,
+        name: &str,
+        kind: PartKind,
+        file_stem: &str,
+        description: &str,
+    ) -> Result<Part> {
+        ensure!(!name.trim().is_empty(), "part name cannot be empty");
+        ensure!(safe_name(file_stem), "file stem must be a simple file name");
+        ensure!(
+            !self
+                .list_parts()?
+                .iter()
+                .any(|part| part.file_stem == file_stem),
+            "file stem {file_stem} is already in use"
+        );
+        let number = self.next_part_number()?;
+        let part = Part {
+            number: number.clone(),
+            name: name.trim().to_owned(),
+            kind,
+            file_stem: file_stem.to_owned(),
+            description: description.to_owned(),
+        };
+        let part_dir = self.part_dir(&number);
+        fs::create_dir_all(&part_dir)?;
+        write_toml(&part_dir.join("part.toml"), &part)?;
+        Ok(part)
+    }
+
+    pub fn part(&self, number: &str) -> Result<Part> {
+        self.check_number(number)?;
+        read_toml(&self.part_dir(number).join("part.toml"))
+    }
+
+    pub fn revision(&self, number: &str, revision: &str) -> Result<Revision> {
+        self.check_number(number)?;
+        ensure!(safe_name(revision), "invalid revision id");
+        read_toml(&self.revision_dir(number, revision).join("rev.toml"))
+    }
+
+    pub fn revisions(&self, number: &str) -> Result<Vec<Revision>> {
+        self.check_number(number)?;
+        let mut revisions: Vec<Revision> = Vec::new();
+        for entry in fs::read_dir(self.part_dir(number))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && entry.path().join("rev.toml").exists() {
+                revisions.push(read_toml(&entry.path().join("rev.toml"))?);
+            }
+        }
+        revisions.sort_by(|a, b| compare_revisions(&a.id, &b.id));
+        Ok(revisions)
+    }
+
+    pub fn list_parts(&self) -> Result<Vec<Part>> {
+        let mut parts: Vec<Part> = Vec::new();
+        for entry in fs::read_dir(self.root.join("parts"))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && entry.path().join("part.toml").exists() {
+                parts.push(read_toml(&entry.path().join("part.toml"))?);
+            }
+        }
+        parts.sort_by(|a, b| a.number.cmp(&b.number));
+        Ok(parts)
+    }
+
+    pub fn latest_revision(&self, number: &str) -> Result<Revision> {
+        self.revisions(number)?
+            .into_iter()
+            .last()
+            .context("part has no revisions")
+    }
+
+    pub fn add_files(&self, number: &str, sources: &[PathBuf]) -> Result<Revision> {
+        ensure!(
+            !self.part_dir(number).join("lock.toml").exists(),
+            "part is checked out in a workspace"
+        );
+        let mut revision = self.latest_revision(number)?;
+        ensure!(
+            revision.state == RevisionState::InWork,
+            "released revisions cannot be changed; revise the part first"
+        );
+        let rev_dir = self.revision_dir(number, &revision.id);
+        for item in copy_sources(sources, &rev_dir)? {
+            revision.files.retain(|existing| existing.name != item.name);
+            revision.files.push(item);
+        }
+        if let Some(model_source) = sources.iter().find(|source| {
+            source
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sc"))
+        }) {
+            if let Ok(document) = super::scfile::read_sc(model_source) {
+                revision.bom = document.bom;
+            }
+            self.generate_revision_previews(&rev_dir, &mut revision.files);
+        }
+        revision.files.sort_by(|a, b| a.name.cmp(&b.name));
+        write_toml(&rev_dir.join("rev.toml"), &revision)?;
+        Ok(revision)
+    }
+
+    pub fn checkin_files(
+        &self,
+        number: &str,
+        sources: &[(PathBuf, String)],
+        bom: Vec<super::model::BomEntry>,
+    ) -> Result<Revision> {
+        let previous = self.revisions(number)?.into_iter().last();
+        let mut files = BTreeMap::new();
+        let id = if let Some(previous) = previous {
+            ensure!(
+                previous.state == RevisionState::InWork,
+                "release revisions are immutable; revise the part first"
+            );
+            let (major, iteration) = previous.id.split_once('.').context("invalid revision id")?;
+            let iteration: u32 = iteration.parse().context("invalid revision iteration")?;
+            let id = format!("{major}.{}", iteration + 1);
+            let destination = self.revision_dir(number, &id);
+            fs::create_dir_all(&destination)?;
+            let old_dir = self.revision_dir(number, &previous.id);
+            for file in previous.files {
+                fs::copy(old_dir.join(&file.name), destination.join(&file.name))
+                    .with_context(|| format!("copying {} to new iteration", file.name))?;
+                files.insert(file.name.clone(), file);
+            }
+            id
+        } else {
+            ensure!(
+                sources.iter().any(|(_, name)| name == "model.sc"),
+                "the first revision of {number} needs a model.sc"
+            );
+            "A.1".to_owned()
+        };
+        let destination = self.revision_dir(number, &id);
+        fs::create_dir_all(&destination)?;
+        for (source, name) in sources {
+            ensure!(
+                safe_name(name) && name != "rev.toml",
+                "invalid workspace file name: {name}"
+            );
+            ensure!(
+                source.is_file(),
+                "workspace file is missing: {}",
+                source.display()
+            );
+            fs::copy(source, destination.join(name))?;
+            files.insert(
+                name.clone(),
+                RevisionFile {
+                    name: name.clone(),
+                    sha256: Self::hash_file(destination.join(name))?,
+                },
+            );
+        }
+        let comment = if id == "A.1" {
+            "Created from workspace"
+        } else {
+            "Checked in from workspace"
+        };
+        let revision = Revision {
+            id,
+            state: RevisionState::InWork,
+            created: now(),
+            comment: comment.to_owned(),
+            files: files.into_values().collect(),
+            bom,
+        };
+        write_toml(&destination.join("rev.toml"), &revision)?;
+        Ok(revision)
+    }
+
+    pub fn revise(&self, number: &str, comment: &str) -> Result<Revision> {
+        ensure!(
+            !self.part_dir(number).join("lock.toml").exists(),
+            "part is checked out in a workspace"
+        );
+        let previous = self.latest_revision(number)?;
+        ensure!(
+            previous.state == RevisionState::Released || previous.state == RevisionState::Obsolete,
+            "release the current in-work revision before starting a new major revision"
+        );
+        let next_major = previous
+            .id
+            .split('.')
+            .next()
+            .unwrap_or("A")
+            .chars()
+            .next()
+            .context("invalid revision id")? as u8
+            + 1;
+        ensure!(next_major <= b'Z', "revision sequence exhausted");
+        let id = format!("{}.1", next_major as char);
+        let destination = self.revision_dir(number, &id);
+        fs::create_dir_all(&destination)?;
+        let source = self.revision_dir(number, &previous.id);
+        for file in &previous.files {
+            fs::copy(source.join(&file.name), destination.join(&file.name))
+                .with_context(|| format!("copying {} to new revision", file.name))?;
+            set_writable(&destination.join(&file.name), true)?;
+        }
+        let revision = Revision {
+            id,
+            state: RevisionState::InWork,
+            created: now(),
+            comment: comment.to_owned(),
+            files: previous.files,
+            bom: previous.bom,
+        };
+        write_toml(&destination.join("rev.toml"), &revision)?;
+        Ok(revision)
+    }
+
+    pub fn release(&self, number: &str, revision_id: &str) -> Result<Revision> {
+        ensure!(
+            !self.part_dir(number).join("lock.toml").exists(),
+            "part is checked out in a workspace"
+        );
+        let mut revision = self.revision(number, revision_id)?;
+        ensure!(
+            revision.state == RevisionState::InWork,
+            "only an in-work revision can be released"
+        );
+        revision.state = RevisionState::Released;
+        write_toml(
+            &self.revision_dir(number, revision_id).join("rev.toml"),
+            &revision,
+        )?;
+        let revision_dir = self.revision_dir(number, revision_id);
+        for file in &revision.files {
+            set_writable(&revision_dir.join(&file.name), false)?;
+        }
+        set_writable(&revision_dir.join("rev.toml"), false)?;
+        set_writable(&revision_dir, false)?;
+        Ok(revision)
+    }
+
+    pub fn update_revision(&self, number: &str, revision: &Revision) -> Result<()> {
+        let mut current = self.revision(number, &revision.id)?;
+        ensure!(
+            current.state == RevisionState::InWork,
+            "released revisions are immutable"
+        );
+        current.bom = revision.bom.clone();
+        current.comment = revision.comment.clone();
+        let revision_dir = self.revision_dir(number, &revision.id);
+        for file in &mut current.files {
+            file.sha256 = Self::hash_file(revision_dir.join(&file.name))?;
+        }
+        write_toml(&revision_dir.join("rev.toml"), &current)
+    }
+
+    pub fn lock_workspace(&self, number: &str, workspace: &Path) -> Result<()> {
+        self.check_number(number)?;
+        let workspace = workspace.canonicalize()?.to_string_lossy().into_owned();
+        let path = self.part_dir(number).join("lock.toml");
+        if path.exists() {
+            let lock: WorkspaceLock = read_toml(&path)?;
+            ensure!(
+                lock.workspace == workspace,
+                "part {number} is already checked out to {}",
+                lock.workspace
+            );
+            return Ok(());
+        }
+        write_toml(
+            &path,
+            &WorkspaceLock {
+                workspace,
+                created: now(),
+            },
+        )
+    }
+
+    /// The workspace a part is checked out to, if any.
+    pub fn lock_owner(&self, number: &str) -> Result<Option<PathBuf>> {
+        self.check_number(number)?;
+        let path = self.part_dir(number).join("lock.toml");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let lock: WorkspaceLock = read_toml(&path)?;
+        Ok(Some(PathBuf::from(lock.workspace)))
+    }
+
+    /// All workspaces that currently hold checked-out parts of this project.
+    pub fn locked_workspaces(&self) -> Result<Vec<PathBuf>> {
+        let mut workspaces = Vec::new();
+        for part in self.list_parts()? {
+            if let Some(workspace) = self.lock_owner(&part.number)? {
+                if !workspaces.contains(&workspace) {
+                    workspaces.push(workspace);
+                }
+            }
+        }
+        Ok(workspaces)
+    }
+
+    pub fn unlock_workspace(&self, number: &str, workspace: &Path) -> Result<()> {
+        self.check_number(number)?;
+        let path = self.part_dir(number).join("lock.toml");
+        if !path.exists() {
+            return Ok(());
+        }
+        let lock: WorkspaceLock = read_toml(&path)?;
+        let workspace = workspace.canonicalize()?.to_string_lossy().into_owned();
+        ensure!(
+            lock.workspace == workspace,
+            "part {number} is locked by another workspace"
+        );
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    fn generate_revision_previews(&self, directory: &Path, files: &mut Vec<RevisionFile>) {
+        let Some(model) = files
+            .iter()
+            .find(|file| file.name.to_ascii_lowercase().ends_with(".sc"))
+        else {
+            return;
+        };
+        match super::solidcraft::generate_previews(
+            &self.config.solidcraft_cli,
+            directory.join(&model.name),
+            directory,
+        ) {
+            Ok(()) => {
+                for name in ["model.3mf", "iso.png"] {
+                    if let Ok(sha256) = Self::hash_file(directory.join(name)) {
+                        files.retain(|file| file.name != name);
+                        files.push(RevisionFile {
+                            name: name.to_owned(),
+                            sha256,
+                        });
+                    }
+                }
+                files.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+            Err(error) => eprintln!("warning: could not generate SolidCraft previews: {error:#}"),
+        }
+    }
+
+    pub fn hash_file(path: impl AsRef<Path>) -> Result<String> {
+        let mut file = fs::File::open(path.as_ref())?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0; 65536];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        Ok(format!("{:x}", hasher.finalize()))
+    }
+
+    pub fn next_part_number(&self) -> Result<String> {
+        let mut max_number = 0u64;
+        for part in self.list_parts()? {
+            if let Some(suffix) = part
+                .number
+                .strip_prefix(&format!("{}-", self.config.number_prefix))
+            {
+                if let Ok(value) = suffix.parse::<u64>() {
+                    max_number = max_number.max(value);
+                }
+            }
+        }
+        Ok(format!(
+            "{}-{:0width$}",
+            self.config.number_prefix,
+            max_number + 1,
+            width = self.config.number_digits
+        ))
+    }
+
+    fn check_number(&self, number: &str) -> Result<()> {
+        ensure!(safe_name(number), "invalid part number");
+        ensure!(
+            self.part_dir(number).join("part.toml").exists(),
+            "unknown part {number}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WorkspaceLock {
+    workspace: String,
+    created: String,
+}
+
+fn validate_sources(sources: &[PathBuf]) -> Result<()> {
+    let mut names = BTreeMap::new();
+    for source in sources {
+        ensure!(
+            source.is_file(),
+            "source file does not exist: {}",
+            source.display()
+        );
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("source file name is not UTF-8")?;
+        let name = if source
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sc"))
+        {
+            "model.sc"
+        } else {
+            name
+        };
+        ensure!(
+            safe_name(name) && name != "rev.toml",
+            "invalid revision file name: {name}"
+        );
+        ensure!(
+            name != "model.3mf" && name != "iso.png",
+            "{name} is reserved for generated previews"
+        );
+        ensure!(
+            !names.insert(name, ()).is_some(),
+            "multiple source files map to {name}"
+        );
+    }
+    Ok(())
+}
+
+fn copy_sources(sources: &[PathBuf], destination: &Path) -> Result<Vec<RevisionFile>> {
+    validate_sources(sources)?;
+    let mut files = BTreeMap::new();
+    for source in sources {
+        let source_name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("source file name is not UTF-8")?;
+        let name = if source
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sc"))
+        {
+            "model.sc"
+        } else {
+            source_name
+        };
+        ensure!(
+            safe_name(name) && name != "rev.toml",
+            "invalid revision file name: {name}"
+        );
+        fs::copy(source, destination.join(name))
+            .with_context(|| format!("copying {}", source.display()))?;
+        set_writable(&destination.join(name), true)?;
+        files.insert(
+            name.to_owned(),
+            RevisionFile {
+                name: name.to_owned(),
+                sha256: Project::hash_file(destination.join(name))?,
+            },
+        );
+    }
+    Ok(files.into_values().collect())
+}
+
+pub(crate) fn set_writable(path: &Path, writable: bool) -> Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(!writable);
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+fn safe_name(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn compare_revisions(a: &str, b: &str) -> std::cmp::Ordering {
+    fn key(value: &str) -> (String, u32) {
+        let mut parts = value.split('.');
+        (
+            parts.next().unwrap_or_default().to_owned(),
+            parts.next().unwrap_or("0").parse().unwrap_or(0),
+        )
+    }
+    key(a).cmp(&key(b))
+}
+
+pub(crate) fn write_toml<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
+    fs::write(path, toml::to_string_pretty(value)?)?;
+    Ok(())
+}
+
+pub(crate) fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let content =
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_revises_and_releases_without_database() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path(), ProjectConfig::default())?;
+        let model = temp.path().join("model.sc");
+        fs::write(&model, b"model A")?;
+        let part = project.create_part(
+            "Tube",
+            PartKind::Part,
+            "TEL-0001_tube",
+            "",
+            &[model.clone()],
+        )?;
+        assert_eq!(part.number, "TEL-0001");
+        assert_eq!(project.latest_revision(&part.number)?.id, "A.1");
+        project.release(&part.number, "A.1")?;
+        assert!(
+            fs::metadata(project.revision_dir(&part.number, "A.1").join("model.sc"))?
+                .permissions()
+                .readonly()
+        );
+        let changed = project.add_files(&part.number, &[model]);
+        assert!(changed.is_err());
+        assert_eq!(project.revise(&part.number, "Tube update")?.id, "B.1");
+        assert!(
+            !fs::metadata(project.revision_dir(&part.number, "B.1").join("model.sc"))?
+                .permissions()
+                .readonly()
+        );
+        assert!(temp.path().join("edm-project.toml").is_file());
+        assert!(!temp.path().join("edm.db").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn creates_projects_only_in_new_or_empty_folders() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("telescope");
+        let config = ProjectConfig {
+            name: "Telescope".to_owned(),
+            number_prefix: "SCP".to_owned(),
+            number_digits: 3,
+            ..ProjectConfig::default()
+        };
+        let project = Project::initialize(&target, config.clone())?;
+        assert!(Project::is_project(&target));
+        assert!(target.join("parts").is_dir() && target.join("baselines").is_dir());
+        assert_eq!(project.next_part_number()?, "SCP-001");
+        assert_eq!(Project::open(&target)?.config, config);
+        assert!(Project::initialize(&target, config.clone()).is_err());
+        let occupied = temp.path().join("occupied");
+        fs::create_dir_all(&occupied)?;
+        fs::write(occupied.join("notes.txt"), b"keep me")?;
+        assert!(Project::initialize(&occupied, config.clone()).is_err());
+        assert!(!occupied.join("parts").exists());
+        let bad_prefix = ProjectConfig {
+            number_prefix: "T/L".to_owned(),
+            ..config
+        };
+        assert!(Project::initialize(temp.path().join("bad"), bad_prefix).is_err());
+        assert!(Project::open(temp.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn opens_folders_created_with_the_former_vault_name() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir_all(temp.path().join("parts"))?;
+        write_toml(
+            &temp.path().join("edm-vault.toml"),
+            &ProjectConfig::default(),
+        )?;
+        assert!(Project::is_project(temp.path()));
+        assert_eq!(Project::open(temp.path())?.config, ProjectConfig::default());
+        Ok(())
+    }
+
+    #[test]
+    fn adds_files_to_in_work_iteration_and_hashes_them() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let model = temp.path().join("model.sc");
+        fs::write(&model, b"CAD model")?;
+        let source = temp.path().join("drawing.pdf");
+        fs::write(&source, b"drawing")?;
+        let part = project.create_part("Tube", PartKind::Part, "TEL-0001_tube", "", &[model])?;
+        let revision = project.add_files(&part.number, &[source])?;
+        assert_eq!(revision.files.len(), 2);
+        assert!(revision.files.iter().all(|file| file.sha256.len() == 64));
+        Ok(())
+    }
+
+    #[test]
+    fn new_models_generate_and_record_previews() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let cli = temp.path().join("solidcraft-cli");
+        fs::write(
+            &cli,
+            "#!/bin/sh\ncase \"$1\" in run) content=mesh ;; snapshot) content=png ;; esac\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then shift; printf '%s' \"$content\" > \"$1\"; fi; shift; done\n",
+        )?;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755))?;
+        let model = temp.path().join("tube.sc");
+        fs::write(&model, b"native model")?;
+        let config = ProjectConfig {
+            solidcraft_cli: cli.to_string_lossy().into_owned(),
+            ..ProjectConfig::default()
+        };
+        let project = Project::initialize(temp.path().join("project"), config)?;
+        let part = project.create_part("Tube", PartKind::Part, "TEL-0001_tube", "", &[model])?;
+        let revision = project.latest_revision(&part.number)?;
+        assert!(revision.files.iter().any(|file| file.name == "model.3mf"));
+        assert!(revision.files.iter().any(|file| file.name == "iso.png"));
+        assert_eq!(
+            fs::read(project.revision_dir(&part.number, "A.1").join("model.3mf"))?,
+            b"mesh"
+        );
+        assert_eq!(
+            fs::read(project.revision_dir(&part.number, "A.1").join("iso.png"))?,
+            b"png"
+        );
+        Ok(())
+    }
+}

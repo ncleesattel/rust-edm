@@ -1,13 +1,23 @@
-use std::path::PathBuf;
-
-use anyhow::Context;
-use eframe::egui;
-use rust_edm::core::{
-    Part, PartKind, Project, ProjectConfig, Revision,
-    workspace::{checkin, checkout},
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
 };
 
-use super::viewer;
+use anyhow::{Context, Result};
+use eframe::egui;
+use rust_edm::core::{
+    Part, PartKind, Project, ProjectConfig, Revision, RevisionState,
+    solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
+    workspace::{
+        add_to_workspace, baselines, checkin, checkout, default_view_dir, is_workspace,
+        new_assembly, open_read_only_view, read_manifest, save_baseline, status,
+    },
+};
+
+use super::{
+    ribbon::{self, Icon},
+    viewer,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -18,13 +28,69 @@ enum Tab {
     Viewer,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RibbonTab {
+    Project,
+    Part,
+    Workspace,
+    View,
+}
+
+/// Everything the ribbon, the part list menus and the panels can ask for.
+#[derive(Clone, PartialEq, Eq)]
+enum Action {
+    NewProject,
+    OpenProject,
+    Refresh,
+    SaveBaseline,
+    NewPart,
+    NewAssembly,
+    AddFiles,
+    Revise,
+    Release,
+    ChooseWorkspace,
+    CheckOut,
+    AddToWorkspace,
+    CheckIn,
+    Status,
+    OpenInSolidCraft,
+    OpenWorkspaceFolder,
+    OpenFile(PathBuf),
+    ShowIso,
+    Show3d,
+    ResetView,
+}
+
+#[derive(Clone)]
+struct PartRow {
+    part: Part,
+    latest: Option<Revision>,
+    lock: Option<PathBuf>,
+}
+
+/// Which ribbon actions apply to the current selection.
+#[derive(Default)]
+struct Enabled {
+    project: bool,
+    part: bool,
+    in_work: bool,
+    revisable: bool,
+    workspace: bool,
+    checked_out_here: bool,
+    locked: bool,
+}
+
 pub struct EdmApp {
     project_path: Option<PathBuf>,
     project: Option<Project>,
-    parts: Vec<Part>,
+    parts: Vec<PartRow>,
     selected: Option<String>,
     tab: Tab,
+    ribbon_tab: RibbonTab,
     message: String,
+    workspace: Option<PathBuf>,
+    configuration: String,
+    baselines: Vec<String>,
     image_path: Option<PathBuf>,
     image: Option<egui::TextureHandle>,
     viewer_angle: f32,
@@ -43,17 +109,31 @@ pub struct EdmApp {
     new_project_prefix: String,
     new_project_digits: usize,
     new_project_solidcraft: String,
+    new_project_app: String,
+    new_assembly_open: bool,
+    new_assembly_name: String,
+    new_assembly_description: String,
+    new_assembly_parts: BTreeMap<String, u32>,
+    new_assembly_launch: bool,
+    baseline_name: Option<String>,
+    open_choice: Option<String>,
+    status_rows: Option<Vec<(String, bool)>>,
 }
 
 impl EdmApp {
-    pub fn new(_context: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(context: &eframe::CreationContext<'_>) -> Self {
+        egui_extras::install_image_loaders(&context.egui_ctx);
         let mut app = Self {
             project_path: std::env::var_os("EDM_PROJECT").map(PathBuf::from),
             project: None,
             parts: Vec::new(),
             selected: None,
             tab: Tab::Info,
+            ribbon_tab: RibbonTab::Project,
             message: "Create a new project or open an existing project folder to begin".to_owned(),
+            workspace: None,
+            configuration: "latest".to_owned(),
+            baselines: Vec::new(),
             image_path: None,
             image: None,
             viewer_angle: 0.7,
@@ -72,6 +152,15 @@ impl EdmApp {
             new_project_prefix: ProjectConfig::default().number_prefix,
             new_project_digits: ProjectConfig::default().number_digits,
             new_project_solidcraft: ProjectConfig::default().solidcraft_cli,
+            new_project_app: detect_app().unwrap_or_default(),
+            new_assembly_open: false,
+            new_assembly_name: String::new(),
+            new_assembly_description: String::new(),
+            new_assembly_parts: BTreeMap::new(),
+            new_assembly_launch: true,
+            baseline_name: None,
+            open_choice: None,
+            status_rows: None,
         };
         if let Some(path) = app.project_path.clone() {
             app.load_project(path);
@@ -80,20 +169,60 @@ impl EdmApp {
     }
 
     fn load_project(&mut self, path: PathBuf) {
-        match Project::open(&path).and_then(|project| {
-            let parts = project.list_parts()?;
-            Ok((project, parts))
-        }) {
-            Ok((project, parts)) => {
-                self.selected = parts.first().map(|part| part.number.clone());
-                self.parts = parts;
+        let switching = self.project_path.as_ref() != Some(&path) || self.project.is_none();
+        match Project::open(&path) {
+            Ok(project) => {
                 self.project = Some(project);
                 self.project_path = Some(path.clone());
-                self.message = format!("Opened {}", path.display());
-                self.image_path = None;
-                self.image = None;
+                if switching {
+                    self.selected = None;
+                    self.workspace = None;
+                    self.configuration = "latest".to_owned();
+                    self.message = format!("Opened {}", path.display());
+                }
+                self.reload();
+                if self.workspace.is_none() {
+                    if let Some(project) = &self.project {
+                        self.workspace = project
+                            .locked_workspaces()
+                            .ok()
+                            .and_then(|workspaces| workspaces.into_iter().next())
+                            .or_else(|| remembered_workspace(project.root()));
+                    }
+                }
             }
             Err(error) => self.message = format!("Could not open project: {error:#}"),
+        }
+    }
+
+    /// Re-reads parts, revisions, locks and baselines from the project folder.
+    fn reload(&mut self) {
+        self.image_path = None;
+        self.image = None;
+        let Some(project) = &self.project else {
+            return;
+        };
+        let rows = project.list_parts().map(|parts| {
+            parts
+                .into_iter()
+                .map(|part| PartRow {
+                    latest: project.latest_revision(&part.number).ok(),
+                    lock: project.lock_owner(&part.number).ok().flatten(),
+                    part,
+                })
+                .collect::<Vec<_>>()
+        });
+        match rows {
+            Ok(rows) => self.parts = rows,
+            Err(error) => self.message = format!("Could not read parts: {error:#}"),
+        }
+        self.baselines = baselines(project).unwrap_or_default();
+        if !self
+            .selected
+            .as_ref()
+            .is_some_and(|number| self.parts.iter().any(|row| &row.part.number == number))
+        {
+            self.selected = self.parts.first().map(|row| row.part.number.clone());
         }
     }
 
@@ -119,6 +248,7 @@ impl EdmApp {
                     number_prefix: self.new_project_prefix.trim().to_owned(),
                     number_digits: self.new_project_digits,
                     solidcraft_cli: self.new_project_solidcraft.trim().to_owned(),
+                    solidcraft_app: self.new_project_app.trim().to_owned(),
                 };
                 Project::initialize(&target, config)?;
                 Ok(target)
@@ -133,13 +263,284 @@ impl EdmApp {
         }
     }
 
-    fn selected_part(&self) -> Option<&Part> {
+    fn selected_row(&self) -> Option<&PartRow> {
         let number = self.selected.as_deref()?;
-        self.parts.iter().find(|part| part.number == number)
+        self.parts.iter().find(|row| row.part.number == number)
     }
 
-    fn latest(&self, number: &str) -> Option<Revision> {
-        self.project.as_ref()?.latest_revision(number).ok()
+    fn enabled(&self) -> Enabled {
+        let mut enabled = Enabled {
+            project: self.project.is_some(),
+            workspace: self.project.is_some() && self.workspace.is_some(),
+            ..Enabled::default()
+        };
+        if let Some(row) = self.selected_row() {
+            enabled.part = true;
+            enabled.locked = row.lock.is_some();
+            enabled.checked_out_here = row.lock.is_some() && row.lock == self.workspace;
+            if let Some(latest) = &row.latest {
+                enabled.in_work = latest.state == RevisionState::InWork && row.lock.is_none();
+                enabled.revisable = latest.state != RevisionState::InWork && row.lock.is_none();
+            }
+        }
+        enabled
+    }
+
+    /// Uses the current workspace, or asks for a folder and makes it the current workspace.
+    fn workspace_or_pick(&mut self) -> Option<PathBuf> {
+        if self.workspace.is_none() {
+            self.choose_workspace();
+        }
+        self.workspace.clone()
+    }
+
+    fn choose_workspace(&mut self) {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Choose a workspace folder (new, empty or an existing workspace)")
+            .pick_folder()
+        else {
+            return;
+        };
+        let folder = folder.canonicalize().unwrap_or(folder);
+        if is_workspace(&folder) {
+            let belongs = read_manifest(&folder).ok().is_some_and(|manifest| {
+                self.project
+                    .as_ref()
+                    .and_then(|project| project.root().canonicalize().ok())
+                    .is_some_and(|root| manifest.project == root.to_string_lossy())
+            });
+            if !belongs {
+                self.message = format!(
+                    "{} is a workspace of a different project",
+                    folder.display()
+                );
+                return;
+            }
+        }
+        if let Some(project) = &self.project {
+            remember_workspace(project.root(), &folder);
+        }
+        self.message = format!("Workspace: {}", folder.display());
+        self.workspace = Some(folder);
+    }
+
+    fn launch(&mut self, path: &Path) {
+        let result = self
+            .project
+            .as_ref()
+            .context("open a project first")
+            .and_then(|project| resolve_app(&project.config.solidcraft_app))
+            .and_then(|app| open_in_app(&app, path));
+        self.message = match result {
+            Ok(()) => format!("Opened {} in SolidCraft", path.display()),
+            Err(error) => format!("Could not start SolidCraft: {error:#}"),
+        };
+    }
+
+    /// Opens the editable workspace copy when there is one, otherwise asks what to do.
+    fn open_part(&mut self, number: &str) {
+        let found = (|| -> Result<Option<PathBuf>> {
+            let project = self.project.as_ref().context("open a project first")?;
+            if let Some(workspace) = project.lock_owner(number)? {
+                return Ok(read_manifest(&workspace)?.model_path(&workspace, number));
+            }
+            if let Some(workspace) = self.workspace.as_ref().filter(|ws| is_workspace(ws)) {
+                return Ok(read_manifest(workspace)?.model_path(workspace, number));
+            }
+            Ok(None)
+        })();
+        match found {
+            Ok(Some(path)) if path.is_file() => self.launch(&path),
+            Ok(_) => self.open_choice = Some(number.to_owned()),
+            Err(error) => self.message = format!("Could not open {number}: {error:#}"),
+        }
+    }
+
+    fn open_read_only(&mut self, number: &str) {
+        let view = self.project.as_ref().context("open a project first").and_then(|project| {
+            open_read_only_view(
+                project,
+                number,
+                &self.configuration,
+                default_view_dir(project, number)?,
+            )
+        });
+        match view {
+            Ok(path) => self.launch(&path),
+            Err(error) => self.message = format!("Could not prepare a read-only copy: {error:#}"),
+        }
+    }
+
+    fn check_out(&mut self, number: &str) -> Option<PathBuf> {
+        let workspace = self.workspace_or_pick()?;
+        let project = self.project.as_ref()?;
+        let result = checkout(project, number, &workspace, &self.configuration);
+        let path = match result {
+            Ok(manifest) => {
+                self.message = format!(
+                    "Checked out {number}; the workspace holds {} part(s)",
+                    manifest.entries.len()
+                );
+                manifest.model_path(&workspace, number)
+            }
+            Err(error) => {
+                self.message = format!("Check-out failed: {error:#}");
+                None
+            }
+        };
+        self.reload();
+        path
+    }
+
+    fn perform(&mut self, action: Action) {
+        let number = self.selected.clone();
+        match action {
+            Action::NewProject => self.new_project_open = true,
+            Action::OpenProject => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Open an EDM project folder")
+                    .pick_folder()
+                {
+                    self.load_project(path);
+                }
+            }
+            Action::Refresh => {
+                self.reload();
+                self.message = "Refreshed".to_owned();
+            }
+            Action::SaveBaseline => self.baseline_name = Some(String::new()),
+            Action::NewPart => self.new_part_open = true,
+            Action::NewAssembly => {
+                self.new_assembly_parts.clear();
+                if let Some(row) = self.selected_row() {
+                    let number = row.part.number.clone();
+                    self.new_assembly_parts.insert(number, 1);
+                }
+                self.new_assembly_open = true;
+            }
+            Action::AddFiles => {
+                let (Some(project), Some(number)) = (&self.project, number) else {
+                    return;
+                };
+                if let Some(files) = rfd::FileDialog::new().pick_files() {
+                    self.message = match project.add_files(&number, &files) {
+                        Ok(_) => format!("Added files to {number}"),
+                        Err(error) => format!("Could not add files: {error:#}"),
+                    };
+                    self.reload();
+                }
+            }
+            Action::Revise => {
+                let (Some(project), Some(number)) = (&self.project, number) else {
+                    return;
+                };
+                self.message = match project.revise(&number, "Started from GUI") {
+                    Ok(revision) => format!("Started {number} {}", revision.id),
+                    Err(error) => format!("Could not revise: {error:#}"),
+                };
+                self.reload();
+            }
+            Action::Release => {
+                let (Some(project), Some(number)) = (&self.project, number) else {
+                    return;
+                };
+                let result = project
+                    .latest_revision(&number)
+                    .and_then(|revision| project.release(&number, &revision.id));
+                self.message = match result {
+                    Ok(revision) => format!("Released {number} {}", revision.id),
+                    Err(error) => format!("Could not release: {error:#}"),
+                };
+                self.reload();
+            }
+            Action::ChooseWorkspace => self.choose_workspace(),
+            Action::CheckOut => {
+                if let Some(number) = number {
+                    self.check_out(&number);
+                }
+            }
+            Action::AddToWorkspace => {
+                let Some(number) = number else {
+                    return;
+                };
+                let Some(workspace) = self.workspace_or_pick() else {
+                    return;
+                };
+                let Some(project) = &self.project else {
+                    return;
+                };
+                self.message = match add_to_workspace(project, &number, &workspace, &self.configuration) {
+                    Ok(manifest) => format!(
+                        "Added {number} to the workspace ({} part(s), not checked out)",
+                        manifest.entries.len()
+                    ),
+                    Err(error) => format!("Could not add to workspace: {error:#}"),
+                };
+                self.reload();
+            }
+            Action::CheckIn => {
+                let Some(workspace) = self.workspace_or_pick() else {
+                    return;
+                };
+                let Some(project) = &self.project else {
+                    return;
+                };
+                self.message = match checkin(project, &workspace) {
+                    Ok(revisions) if revisions.is_empty() => {
+                        "Nothing to check in; the workspace is unchanged".to_owned()
+                    }
+                    Ok(revisions) => format!(
+                        "Checked in {} revision(s): {}",
+                        revisions.len(),
+                        revisions
+                            .iter()
+                            .map(|revision| revision.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Err(error) => format!("Check-in failed: {error:#}"),
+                };
+                self.reload();
+            }
+            Action::Status => {
+                let Some(workspace) = self.workspace.clone() else {
+                    return;
+                };
+                match status(&workspace) {
+                    Ok(rows) => self.status_rows = Some(rows),
+                    Err(error) => self.message = format!("Could not read workspace: {error:#}"),
+                }
+            }
+            Action::OpenInSolidCraft => {
+                if let Some(number) = number {
+                    self.open_part(&number);
+                }
+            }
+            Action::OpenWorkspaceFolder => {
+                if let Some(workspace) = self.workspace.clone() {
+                    if let Err(error) = open_with_default(&workspace) {
+                        self.message = format!("Could not open folder: {error:#}");
+                    }
+                }
+            }
+            Action::OpenFile(path) => {
+                if let Err(error) = open_with_default(&path) {
+                    self.message = format!("Could not open {}: {error:#}", path.display());
+                }
+            }
+            Action::ShowIso => {
+                self.tab = Tab::Viewer;
+                self.show_3d = false;
+            }
+            Action::Show3d => {
+                self.tab = Tab::Viewer;
+                self.show_3d = true;
+            }
+            Action::ResetView => {
+                self.viewer_angle = 0.7;
+                self.viewer_zoom = 1.0;
+            }
+        }
     }
 
     fn draw_preview(
@@ -154,18 +555,16 @@ impl EdmApp {
         };
         let dir = project.revision_dir(number, &revision.id);
         let png_path = dir.join("iso.png");
-        if png_path.is_file() {
-            if self.image_path.as_ref() != Some(&png_path) {
-                if let Ok(image) = image::open(&png_path) {
-                    let rgba = image.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    self.image = Some(context.load_texture(
-                        "iso-preview",
-                        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
-                        Default::default(),
-                    ));
-                    self.image_path = Some(png_path);
-                }
+        if png_path.is_file() && self.image_path.as_ref() != Some(&png_path) {
+            if let Ok(image) = image::open(&png_path) {
+                let rgba = image.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                self.image = Some(context.load_texture(
+                    "iso-preview",
+                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                    Default::default(),
+                ));
+                self.image_path = Some(png_path);
             }
         }
         if let Some(texture) = &self.image {
@@ -176,368 +575,856 @@ impl EdmApp {
             ui.label("No ISO PNG preview is available yet. Check in a model or use `edm preview`.");
         }
     }
+
+    fn ribbon(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            for (tab, title) in [
+                (RibbonTab::Project, "Project"),
+                (RibbonTab::Part, "Part"),
+                (RibbonTab::Workspace, "Workspace"),
+                (RibbonTab::View, "View"),
+            ] {
+                let text = egui::RichText::new(title).size(14.0);
+                if ui.selectable_label(self.ribbon_tab == tab, text).clicked() {
+                    self.ribbon_tab = tab;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let title = match (&self.project, &self.project_path) {
+                    (Some(project), Some(path)) => {
+                        format!("{} — {}", project.config.name, path.display())
+                    }
+                    _ => "No project open".to_owned(),
+                };
+                ui.label(egui::RichText::new(title).weak());
+            });
+        });
+        ui.separator();
+        let on = self.enabled();
+        let mut push = |condition: bool, action: Action| {
+            if condition {
+                actions.push(action);
+            }
+        };
+        ui.horizontal(|ui| match self.ribbon_tab {
+            RibbonTab::Project => {
+                ribbon::group(ui, "Project", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::ProjectNew, "New project", true, "Create a new project in a new or empty folder"),
+                        Action::NewProject,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::ProjectOpen, "Open project", true, "Open an existing project folder"),
+                        Action::OpenProject,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Refresh, "Refresh", on.project, "Re-read parts, revisions and locks from disk"),
+                        Action::Refresh,
+                    );
+                });
+                ribbon::group(ui, "Baselines", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::Baseline, "Save baseline", on.workspace, "Freeze the revisions in the current workspace under a name"),
+                        Action::SaveBaseline,
+                    );
+                });
+            }
+            RibbonTab::Part => {
+                ribbon::group(ui, "Create", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::PartNew, "New part", on.project, "Create a part from a SolidCraft file and optional documents"),
+                        Action::NewPart,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::AssemblyNew, "New assembly", on.project, "Create an assembly from project parts and open it in SolidCraft"),
+                        Action::NewAssembly,
+                    );
+                });
+                ribbon::group(ui, "Edit", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::AddFiles, "Add files", on.in_work, "Add a drawing, report or new model to the in-work revision"),
+                        Action::AddFiles,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Revise, "Revise", on.revisable, "Start the next revision (e.g. B.1) of a released part"),
+                        Action::Revise,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Release, "Release", on.in_work, "Release the in-work revision; it becomes read-only"),
+                        Action::Release,
+                    );
+                });
+                ribbon::group(ui, "SolidCraft", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::OpenSolidCraft, "Open in SolidCraft", on.part, "Open the selected part in SolidCraft"),
+                        Action::OpenInSolidCraft,
+                    );
+                });
+            }
+            RibbonTab::Workspace => {
+                ribbon::group(ui, "Workspace", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::Workspace, "Set workspace", on.project, "Choose the workspace folder that SolidCraft works in"),
+                        Action::ChooseWorkspace,
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("Configuration").small());
+                        egui::ComboBox::from_id_salt("configuration")
+                            .width(130.0)
+                            .selected_text(configuration_label(&self.configuration))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.configuration, "latest".to_owned(), "Latest");
+                                ui.selectable_value(&mut self.configuration, "released".to_owned(), "Latest released");
+                                for name in &self.baselines {
+                                    let value = format!("baseline:{name}");
+                                    let label = configuration_label(&value);
+                                    ui.selectable_value(&mut self.configuration, value, label);
+                                }
+                            });
+                        push(
+                            ribbon::small_button(ui, Icon::OpenFolder, "Open folder", on.workspace, "Show the workspace folder in the file manager"),
+                            Action::OpenWorkspaceFolder,
+                        );
+                        push(
+                            ribbon::small_button(ui, Icon::Status, "Status", on.workspace, "List modified and new files in the workspace"),
+                            Action::Status,
+                        );
+                    });
+                });
+                ribbon::group(ui, "Check out / in", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::CheckOut, "Check out", on.part && !on.checked_out_here, "Copy the part and its children to the workspace and lock it for editing"),
+                        Action::CheckOut,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::AddToWorkspace, "Add to workspace", on.part, "Copy the part to the workspace without locking it, e.g. to use it in a new assembly"),
+                        Action::AddToWorkspace,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::CheckIn, "Check in", on.workspace, "Store changed files and register new SolidCraft files as parts"),
+                        Action::CheckIn,
+                    );
+                });
+                ribbon::group(ui, "SolidCraft", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::OpenSolidCraft, "Open in SolidCraft", on.part, "Open the workspace copy, or check out / open read-only"),
+                        Action::OpenInSolidCraft,
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Current workspace").small().weak());
+                    ui.label(
+                        self.workspace
+                            .as_ref()
+                            .map_or("(none chosen)".to_owned(), |path| path.display().to_string()),
+                    );
+                    if on.locked && !on.checked_out_here {
+                        ui.label(egui::RichText::new("Selected part is checked out to another workspace").small().color(egui::Color32::from_rgb(230, 81, 0)));
+                    }
+                });
+            }
+            RibbonTab::View => {
+                ribbon::group(ui, "Preview", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::ViewIso, "ISO image", on.part, "Show the rendered ISO PNG"),
+                        Action::ShowIso,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::View3d, "3D viewer", on.part, "Rotate and zoom the 3MF model"),
+                        Action::Show3d,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::ResetView, "Reset view", on.part, "Back to the isometric start view"),
+                        Action::ResetView,
+                    );
+                });
+            }
+        });
+    }
+
+    fn part_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.heading("Parts");
+        ui.separator();
+        let mut clicked = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for row in &self.parts {
+                let selected = self.selected.as_deref() == Some(&row.part.number);
+                let response = ui
+                    .horizontal(|ui| {
+                        let icon = match row.part.kind {
+                            PartKind::Part => Icon::Part,
+                            PartKind::Assembly => Icon::Assembly,
+                        };
+                        ui.add(icon.image(16.0));
+                        let revision = row
+                            .latest
+                            .as_ref()
+                            .map_or(String::new(), |revision| format!("  {}", revision.id));
+                        let response = ui.selectable_label(
+                            selected,
+                            format!("{}  {}{revision}", row.part.number, row.part.name),
+                        );
+                        if let Some(lock) = &row.lock {
+                            ui.add(Icon::Locked.image(14.0))
+                                .on_hover_text(format!("Checked out to {}", lock.display()));
+                        }
+                        response
+                    })
+                    .inner;
+                if response.clicked() || response.secondary_clicked() {
+                    clicked = Some(row.part.number.clone());
+                }
+                if response.double_clicked() {
+                    clicked = Some(row.part.number.clone());
+                    actions.push(Action::OpenInSolidCraft);
+                }
+                response.context_menu(|ui| {
+                    let items = [
+                        (Icon::OpenSolidCraft, "Open in SolidCraft", Action::OpenInSolidCraft, true),
+                        (Icon::CheckOut, "Check out", Action::CheckOut, row.lock.is_none()),
+                        (Icon::AddToWorkspace, "Add to workspace", Action::AddToWorkspace, true),
+                        (Icon::AssemblyNew, "New assembly with this part", Action::NewAssembly, true),
+                        (Icon::Revise, "Revise", Action::Revise, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state != RevisionState::InWork)),
+                        (Icon::Release, "Release", Action::Release, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state == RevisionState::InWork)),
+                    ];
+                    for (icon, label, action, enabled) in items {
+                        if ui
+                            .add_enabled(enabled, egui::Button::image_and_text(icon.image(16.0), label))
+                            .clicked()
+                        {
+                            clicked = Some(row.part.number.clone());
+                            actions.push(action);
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(number) = clicked {
+            if self.selected.as_ref() != Some(&number) {
+                self.image_path = None;
+                self.image = None;
+            }
+            self.selected = Some(number);
+        }
+    }
+
+    fn details(&mut self, ui: &mut egui::Ui, context: &egui::Context, actions: &mut Vec<Action>) {
+        if self.project.is_none() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.3);
+                ui.heading("No project open");
+                ui.add_space(8.0);
+                if ui
+                    .add(egui::Button::image_and_text(Icon::ProjectNew.image(24.0), "Create a new project…"))
+                    .clicked()
+                {
+                    actions.push(Action::NewProject);
+                }
+                if ui
+                    .add(egui::Button::image_and_text(Icon::ProjectOpen.image(24.0), "Open an existing project…"))
+                    .clicked()
+                {
+                    actions.push(Action::OpenProject);
+                }
+            });
+            return;
+        }
+        let Some(row) = self.selected_row().cloned() else {
+            ui.centered_and_justified(|ui| ui.label("Create a part to begin"));
+            return;
+        };
+        let part = row.part;
+        ui.heading(format!("{} — {}", part.number, part.name));
+        ui.horizontal(|ui| {
+            for (title, tab) in [
+                ("Info", Tab::Info),
+                ("Files", Tab::Files),
+                ("History", Tab::History),
+                ("BOM", Tab::Bom),
+                ("Viewer", Tab::Viewer),
+            ] {
+                if ui.selectable_label(self.tab == tab, title).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+        ui.separator();
+        let Some(revision) = row.latest else {
+            ui.label("No revision yet — check in the workspace to create A.1");
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let revision_dir = project.revision_dir(&part.number, &revision.id);
+        match self.tab {
+            Tab::Info => {
+                egui::Grid::new("info").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                    let kind = match part.kind {
+                        PartKind::Part => "Part",
+                        PartKind::Assembly => "Assembly",
+                    };
+                    for (label, value) in [
+                        ("Type", kind.to_owned()),
+                        ("Description", part.description.clone()),
+                        ("Workspace file", format!("{}.sc", part.file_stem)),
+                        ("Latest revision", format!("{} ({:?})", revision.id, revision.state)),
+                        ("Created", revision.created.clone()),
+                        ("Comment", revision.comment.clone()),
+                        (
+                            "Checked out",
+                            row.lock.as_ref().map_or("no".to_owned(), |path| format!("to {}", path.display())),
+                        ),
+                    ] {
+                        ui.label(egui::RichText::new(label).strong());
+                        ui.label(value);
+                        ui.end_row();
+                    }
+                });
+            }
+            Tab::Files => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::Grid::new("files").num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
+                        for file in &revision.files {
+                            ui.label(&file.name);
+                            ui.label(
+                                egui::RichText::new(format!("SHA-256 {}", &file.sha256[..file.sha256.len().min(12)]))
+                                    .monospace()
+                                    .weak(),
+                            );
+                            if file.name.to_ascii_lowercase().ends_with(".sc") {
+                                if ui
+                                    .add(egui::Button::image_and_text(Icon::OpenSolidCraft.image(16.0), "Open in SolidCraft"))
+                                    .clicked()
+                                {
+                                    actions.push(Action::OpenInSolidCraft);
+                                }
+                            } else if ui.button("Open").clicked() {
+                                actions.push(Action::OpenFile(revision_dir.join(&file.name)));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            Tab::History => {
+                if let Ok(revisions) = project.revisions(&part.number) {
+                    egui::Grid::new("history").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                        for item in revisions.into_iter().rev() {
+                            ui.label(egui::RichText::new(&item.id).strong());
+                            ui.label(format!("{:?}", item.state));
+                            ui.label(&item.created);
+                            ui.label(&item.comment);
+                            ui.end_row();
+                        }
+                    });
+                }
+            }
+            Tab::Bom => {
+                if revision.bom.is_empty() {
+                    ui.label("No BOM entries");
+                }
+                let mut select = None;
+                egui::Grid::new("bom").num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
+                    for child in &revision.bom {
+                        let name = self
+                            .parts
+                            .iter()
+                            .find(|row| row.part.number == child.number)
+                            .map_or(String::new(), |row| row.part.name.clone());
+                        if ui.link(&child.number).on_hover_text("Select this part").clicked() {
+                            select = Some(child.number.clone());
+                        }
+                        ui.label(name);
+                        ui.label(format!("× {}", child.qty));
+                        ui.end_row();
+                    }
+                });
+                if let Some(number) = select {
+                    self.selected = Some(number);
+                    self.image_path = None;
+                    self.image = None;
+                }
+            }
+            Tab::Viewer => {
+                let mesh = revision_dir.join("model.3mf");
+                let has_mesh = mesh.is_file();
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(!self.show_3d, "ISO PNG").clicked() {
+                        self.show_3d = false;
+                    }
+                    if has_mesh && ui.selectable_label(self.show_3d, "Interactive 3D").clicked() {
+                        self.show_3d = true;
+                    }
+                });
+                if has_mesh && self.show_3d {
+                    viewer::show(ui, &mesh, &mut self.viewer_angle, &mut self.viewer_zoom);
+                } else {
+                    self.draw_preview(ui, context, &part.number, &revision);
+                }
+            }
+        }
+    }
+
+    fn dialogs(&mut self, context: &egui::Context) {
+        self.new_project_dialog(context);
+        self.new_part_dialog(context);
+        self.new_assembly_dialog(context);
+        self.baseline_dialog(context);
+        self.open_choice_dialog(context);
+        self.status_window(context);
+    }
+
+    fn new_project_dialog(&mut self, context: &egui::Context) {
+        if !self.new_project_open {
+            return;
+        }
+        let mut create_project = false;
+        let target = self.new_project_target();
+        let mut open = self.new_project_open;
+        egui::Window::new("Create project")
+            .open(&mut open)
+            .collapsible(false)
+            .show(context, |ui| {
+                egui::Grid::new("new-project")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Project name");
+                        ui.text_edit_singleline(&mut self.new_project_name);
+                        ui.end_row();
+                        ui.label("Location");
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                self.new_project_parent
+                                    .as_ref()
+                                    .map_or("(not chosen)".to_owned(), |path| path.display().to_string()),
+                            );
+                            if ui.button("Browse…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                    self.new_project_parent = Some(path);
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Folder name");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_project_folder)
+                                .hint_text(folder_name_from(&self.new_project_name)),
+                        );
+                        ui.end_row();
+                        ui.label("Part number prefix");
+                        ui.text_edit_singleline(&mut self.new_project_prefix);
+                        ui.end_row();
+                        ui.label("Number digits");
+                        ui.add(egui::DragValue::new(&mut self.new_project_digits).range(1..=9));
+                        ui.end_row();
+                        ui.label("SolidCraft CLI");
+                        ui.text_edit_singleline(&mut self.new_project_solidcraft);
+                        ui.end_row();
+                        ui.label("SolidCraft app");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_project_app)
+                                .hint_text("found from the desktop entry when empty"),
+                        );
+                        ui.end_row();
+                    });
+                ui.separator();
+                ui.label(format!(
+                    "First part number: {}-{:0width$}",
+                    self.new_project_prefix.trim(),
+                    1,
+                    width = self.new_project_digits
+                ));
+                ui.label(target.as_ref().map_or(
+                    "Choose a location and a name to see the project folder".to_owned(),
+                    |path| format!("Project folder: {}", path.display()),
+                ));
+                let ready = target.is_some() && !self.new_project_name.trim().is_empty();
+                if ui.add_enabled(ready, egui::Button::new("Create")).clicked() {
+                    create_project = true;
+                }
+            });
+        self.new_project_open = open && self.new_project_open;
+        if create_project {
+            self.create_project();
+        }
+    }
+
+    fn new_part_dialog(&mut self, context: &egui::Context) {
+        if !self.new_part_open {
+            return;
+        }
+        let mut create_part = false;
+        egui::Window::new("Create part")
+            .open(&mut self.new_part_open)
+            .collapsible(false)
+            .show(context, |ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut self.new_part_name);
+                ui.label("Workspace file stem (for example TEL-0001_tube)");
+                ui.text_edit_singleline(&mut self.new_part_stem);
+                ui.label("Description");
+                ui.text_edit_singleline(&mut self.new_part_description);
+                ui.checkbox(&mut self.new_part_assembly, "Assembly");
+                if ui.button("Select CAD model and optional documents…").clicked() {
+                    if let Some(files) = rfd::FileDialog::new().pick_files() {
+                        self.new_part_files = files;
+                    }
+                }
+                ui.label(format!("{} file(s) selected", self.new_part_files.len()));
+                if ui.button("Create").clicked() {
+                    create_part = true;
+                }
+            });
+        if !create_part {
+            return;
+        }
+        let result = self.project.as_ref().context("open a project first").and_then(|project| {
+            project.create_part(
+                &self.new_part_name,
+                if self.new_part_assembly {
+                    PartKind::Assembly
+                } else {
+                    PartKind::Part
+                },
+                &self.new_part_stem,
+                &self.new_part_description,
+                &self.new_part_files,
+            )
+        });
+        match result {
+            Ok(part) => {
+                self.message = format!("Created {} {} at A.1", part.number, part.name);
+                self.new_part_open = false;
+                self.new_part_name.clear();
+                self.new_part_stem.clear();
+                self.new_part_description.clear();
+                self.new_part_files.clear();
+                self.selected = Some(part.number);
+                self.reload();
+            }
+            Err(error) => self.message = format!("Could not create part: {error:#}"),
+        }
+    }
+
+    fn new_assembly_dialog(&mut self, context: &egui::Context) {
+        if !self.new_assembly_open {
+            return;
+        }
+        let mut create = false;
+        let mut choose_workspace = false;
+        let mut open = self.new_assembly_open;
+        let next_number = self
+            .project
+            .as_ref()
+            .and_then(|project| project.next_part_number().ok())
+            .unwrap_or_default();
+        egui::Window::new("New assembly")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(context, |ui| {
+                egui::Grid::new("new-assembly").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut self.new_assembly_name);
+                    ui.end_row();
+                    ui.label("Description");
+                    ui.text_edit_singleline(&mut self.new_assembly_description);
+                    ui.end_row();
+                    ui.label("Workspace");
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            self.workspace
+                                .as_ref()
+                                .map_or("(none chosen)".to_owned(), |path| path.display().to_string()),
+                        );
+                        if ui.button("Choose…").clicked() {
+                            choose_workspace = true;
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.separator();
+                ui.label(egui::RichText::new("Parts to insert (each copy is placed at the origin)").strong());
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    egui::Grid::new("assembly-parts").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
+                        for row in &self.parts {
+                            if row.latest.is_none() {
+                                continue;
+                            }
+                            let number = &row.part.number;
+                            let mut included = self.new_assembly_parts.contains_key(number);
+                            if ui.checkbox(&mut included, format!("{number}  {}", row.part.name)).changed() {
+                                if included {
+                                    self.new_assembly_parts.insert(number.clone(), 1);
+                                } else {
+                                    self.new_assembly_parts.remove(number);
+                                }
+                            }
+                            if let Some(qty) = self.new_assembly_parts.get_mut(number) {
+                                ui.add(egui::DragValue::new(qty).range(1..=999).prefix("× "));
+                            } else {
+                                ui.label("");
+                            }
+                            ui.label(egui::RichText::new(format!("{:?}", row.part.kind)).weak());
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.separator();
+                ui.checkbox(&mut self.new_assembly_launch, "Open in SolidCraft afterwards");
+                let stem = rust_edm::core::workspace::slug(&self.new_assembly_name, "assembly");
+                ui.label(format!("New file: {next_number}_{stem}.sc (revision A.1, checked out)"));
+                let ready = !self.new_assembly_name.trim().is_empty();
+                if ui
+                    .add_enabled(ready, egui::Button::image_and_text(Icon::AssemblyNew.image(18.0), "Create assembly"))
+                    .clicked()
+                {
+                    create = true;
+                }
+            });
+        self.new_assembly_open = open && self.new_assembly_open;
+        if choose_workspace {
+            self.choose_workspace();
+        }
+        if !create {
+            return;
+        }
+        let Some(workspace) = self.workspace_or_pick() else {
+            return;
+        };
+        let components: Vec<(String, u32)> = self
+            .new_assembly_parts
+            .iter()
+            .map(|(number, qty)| (number.clone(), *qty))
+            .collect();
+        let result = self.project.as_ref().context("open a project first").and_then(|project| {
+            new_assembly(
+                project,
+                &self.new_assembly_name,
+                &self.new_assembly_description,
+                &components,
+                &workspace,
+            )
+        });
+        match result {
+            Ok((part, path)) => {
+                self.message = format!("Created {} {} in {}", part.number, part.name, workspace.display());
+                self.new_assembly_open = false;
+                self.new_assembly_name.clear();
+                self.new_assembly_description.clear();
+                self.selected = Some(part.number);
+                self.reload();
+                if self.new_assembly_launch {
+                    self.launch(&path);
+                }
+            }
+            Err(error) => self.message = format!("Could not create assembly: {error:#}"),
+        }
+    }
+
+    fn baseline_dialog(&mut self, context: &egui::Context) {
+        let Some(mut name) = self.baseline_name.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new("Save baseline")
+            .open(&mut open)
+            .collapsible(false)
+            .show(context, |ui| {
+                ui.label("Freezes the revision of every part in the current workspace.");
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut name);
+                });
+                if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Save")).clicked() {
+                    save = true;
+                }
+            });
+        if save {
+            let result = match (&self.project, &self.workspace) {
+                (Some(project), Some(workspace)) => save_baseline(project, name.trim(), workspace),
+                _ => Err(anyhow::anyhow!("choose a workspace first")),
+            };
+            match result {
+                Ok(baseline) => {
+                    self.message = format!(
+                        "Saved baseline {} with {} part(s)",
+                        baseline.name,
+                        baseline.parts.len()
+                    );
+                    self.reload();
+                }
+                Err(error) => {
+                    self.message = format!("Could not save baseline: {error:#}");
+                    self.baseline_name = Some(name);
+                }
+            }
+        } else if open {
+            self.baseline_name = Some(name);
+        }
+    }
+
+    fn open_choice_dialog(&mut self, context: &egui::Context) {
+        let Some(number) = self.open_choice.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut choice = None;
+        egui::Window::new("Open in SolidCraft")
+            .open(&mut open)
+            .collapsible(false)
+            .show(context, |ui| {
+                ui.label(format!("{number} is not in your workspace."));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::image_and_text(Icon::CheckOut.image(18.0), "Check out & open"))
+                        .on_hover_text("Copy it to the workspace and lock it, so you can save changes and check them in")
+                        .clicked()
+                    {
+                        choice = Some(true);
+                    }
+                    if ui
+                        .add(egui::Button::image_and_text(Icon::ViewIso.image(18.0), "Open read-only"))
+                        .on_hover_text("Open a temporary read-only copy (in ~/.cache/rust-edm/views)")
+                        .clicked()
+                    {
+                        choice = Some(false);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.open_choice = None;
+                    }
+                });
+            });
+        if !open {
+            self.open_choice = None;
+        }
+        if let Some(check_out) = choice {
+            self.open_choice = None;
+            if check_out {
+                if let Some(path) = self.check_out(&number) {
+                    self.launch(&path);
+                }
+            } else {
+                self.open_read_only(&number);
+            }
+        }
+    }
+
+    fn status_window(&mut self, context: &egui::Context) {
+        let Some(rows) = &self.status_rows else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Workspace status")
+            .open(&mut open)
+            .default_width(480.0)
+            .show(context, |ui| {
+                if let Some(workspace) = &self.workspace {
+                    ui.label(egui::RichText::new(workspace.display().to_string()).weak());
+                }
+                if rows.iter().all(|(_, changed)| !changed) {
+                    ui.label("Workspace is clean");
+                }
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    egui::Grid::new("status").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                        for (file, changed) in rows {
+                            let (state, color, name) = match file.strip_prefix("new:") {
+                                Some(name) => ("new", egui::Color32::from_rgb(21, 101, 192), name),
+                                None if *changed => ("modified", egui::Color32::from_rgb(230, 81, 0), file.as_str()),
+                                None => ("clean", ui.visuals().weak_text_color(), file.as_str()),
+                            };
+                            ui.label(egui::RichText::new(state).color(color));
+                            ui.label(name);
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+        if !open {
+            self.status_rows = None;
+        }
+    }
 }
 
 impl eframe::App for EdmApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::TopBottomPanel::top("toolbar").show(context, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("New project…").clicked() {
-                    self.new_project_open = true;
-                }
-                if ui.button("Open project…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        self.load_project(path);
-                    }
-                }
-                if ui.button("Refresh").clicked() {
-                    if let Some(path) = self.project_path.clone() {
-                        self.load_project(path);
-                    }
-                }
-                if ui.button("New part…").clicked() {
-                    self.new_part_open = true;
-                }
-                if ui.button("Add files…").clicked() {
-                    if let (Some(project), Some(number)) = (&self.project, self.selected.clone()) {
-                        if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            match project.add_files(&number, &files) {
-                                Ok(_) => self.message = format!("Added files to {number}"),
-                                Err(error) => {
-                                    self.message = format!("Could not add files: {error:#}")
-                                }
-                            }
-                            if let Some(path) = self.project_path.clone() {
-                                self.load_project(path);
-                            }
-                        }
-                    }
-                }
-                if ui.button("Revise").clicked() {
-                    if let (Some(project), Some(number)) = (&self.project, self.selected.clone()) {
-                        match project.revise(&number, "Started from GUI") {
-                            Ok(revision) => {
-                                self.message = format!("Started {} {}", number, revision.id)
-                            }
-                            Err(error) => self.message = format!("Could not revise: {error:#}"),
-                        }
-                        if let Some(path) = self.project_path.clone() {
-                            self.load_project(path);
-                        }
-                    }
-                }
-                if ui.button("Release latest").clicked() {
-                    if let (Some(project), Some(number)) = (&self.project, self.selected.clone()) {
-                        let result = project
-                            .latest_revision(&number)
-                            .and_then(|revision| project.release(&number, &revision.id));
-                        match result {
-                            Ok(revision) => {
-                                self.message = format!("Released {} {}", number, revision.id)
-                            }
-                            Err(error) => self.message = format!("Could not release: {error:#}"),
-                        }
-                        if let Some(path) = self.project_path.clone() {
-                            self.load_project(path);
-                        }
-                    }
-                }
-                if ui.button("Check out selected…").clicked() {
-                    if let (Some(project), Some(part)) = (&self.project, self.selected_part()) {
-                        if let Some(workspace) = rfd::FileDialog::new().pick_folder() {
-                            match checkout(project, &part.number, workspace, "latest") {
-                                Ok(_) => self.message = format!("Checked out {}", part.number),
-                                Err(error) => self.message = format!("Checkout failed: {error:#}"),
-                            }
-                        }
-                    }
-                }
-                if ui.button("Check in workspace…").clicked() {
-                    if let (Some(project), Some(workspace)) =
-                        (&self.project, rfd::FileDialog::new().pick_folder())
-                    {
-                        match checkin(project, workspace) {
-                            Ok(revisions) => {
-                                self.message = format!("Checked in {} part(s)", revisions.len())
-                            }
-                            Err(error) => self.message = format!("Check-in failed: {error:#}"),
-                        }
-                    }
-                }
-                ui.separator();
-                ui.label(
-                    self.project_path
-                        .as_ref()
-                        .map_or("No project open".to_owned(), |path| {
-                            path.display().to_string()
-                        }),
-                );
-            });
+        let mut actions = Vec::new();
+        egui::TopBottomPanel::top("ribbon").show(context, |ui| {
+            ui.add_space(2.0);
+            self.ribbon(ui, &mut actions);
+            ui.add_space(2.0);
         });
         egui::TopBottomPanel::bottom("status").show(context, |ui| {
             ui.label(&self.message);
         });
-        let mut create_project = false;
-        if self.new_project_open {
-            let target = self.new_project_target();
-            let mut open = self.new_project_open;
-            egui::Window::new("Create project")
-                .open(&mut open)
-                .collapsible(false)
-                .show(context, |ui| {
-                    egui::Grid::new("new-project")
-                        .num_columns(2)
-                        .spacing([12.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Project name");
-                            ui.text_edit_singleline(&mut self.new_project_name);
-                            ui.end_row();
-                            ui.label("Location");
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    self.new_project_parent
-                                        .as_ref()
-                                        .map_or("(not chosen)".to_owned(), |path| {
-                                            path.display().to_string()
-                                        }),
-                                );
-                                if ui.button("Browse…").clicked() {
-                                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                                        self.new_project_parent = Some(path);
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                            ui.label("Folder name");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.new_project_folder)
-                                    .hint_text(folder_name_from(&self.new_project_name)),
-                            );
-                            ui.end_row();
-                            ui.label("Part number prefix");
-                            ui.text_edit_singleline(&mut self.new_project_prefix);
-                            ui.end_row();
-                            ui.label("Number digits");
-                            ui.add(egui::DragValue::new(&mut self.new_project_digits).range(1..=9));
-                            ui.end_row();
-                            ui.label("SolidCraft CLI");
-                            ui.text_edit_singleline(&mut self.new_project_solidcraft);
-                            ui.end_row();
-                        });
-                    ui.separator();
-                    ui.label(format!(
-                        "First part number: {}-{:0width$}",
-                        self.new_project_prefix.trim(),
-                        1,
-                        width = self.new_project_digits
-                    ));
-                    ui.label(target.as_ref().map_or(
-                        "Choose a location and a name to see the project folder".to_owned(),
-                        |path| format!("Project folder: {}", path.display()),
-                    ));
-                    let ready = target.is_some() && !self.new_project_name.trim().is_empty();
-                    if ui.add_enabled(ready, egui::Button::new("Create")).clicked() {
-                        create_project = true;
-                    }
-                });
-            self.new_project_open = open && self.new_project_open;
-        }
-        if create_project {
-            self.create_project();
-        }
-        let mut create_part = false;
-        if self.new_part_open {
-            egui::Window::new("Create part")
-                .open(&mut self.new_part_open)
-                .show(context, |ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut self.new_part_name);
-                    ui.label("Workspace file stem (for example TEL-0001_tube)");
-                    ui.text_edit_singleline(&mut self.new_part_stem);
-                    ui.label("Description");
-                    ui.text_edit_singleline(&mut self.new_part_description);
-                    ui.checkbox(&mut self.new_part_assembly, "Assembly");
-                    if ui
-                        .button("Select CAD model and optional documents…")
-                        .clicked()
-                    {
-                        if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            self.new_part_files = files;
-                        }
-                    }
-                    ui.label(format!("{} file(s) selected", self.new_part_files.len()));
-                    if ui.button("Create").clicked() {
-                        create_part = true;
-                    }
-                });
-        }
-        if create_part {
-            let result = self
-                .project
-                .as_ref()
-                .context("open a project first")
-                .and_then(|project| {
-                    project.create_part(
-                        &self.new_part_name,
-                        if self.new_part_assembly {
-                            PartKind::Assembly
-                        } else {
-                            PartKind::Part
-                        },
-                        &self.new_part_stem,
-                        &self.new_part_description,
-                        &self.new_part_files,
-                    )
-                });
-            match result {
-                Ok(part) => {
-                    self.message = format!("Created {} {} at A.1", part.number, part.name);
-                    self.new_part_open = false;
-                    self.new_part_name.clear();
-                    self.new_part_stem.clear();
-                    self.new_part_description.clear();
-                    self.new_part_files.clear();
-                    if let Some(path) = self.project_path.clone() {
-                        self.load_project(path);
-                    }
-                    self.selected = Some(part.number);
-                }
-                Err(error) => self.message = format!("Could not create part: {error:#}"),
-            }
-        }
         egui::SidePanel::left("parts")
             .resizable(true)
-            .default_width(210.0)
-            .show(context, |ui| {
-                ui.heading("Parts");
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for part in &self.parts {
-                        let label = format!("{}  {}", part.number, part.name);
-                        if ui
-                            .selectable_label(self.selected.as_deref() == Some(&part.number), label)
-                            .clicked()
-                        {
-                            self.selected = Some(part.number.clone());
-                            self.image_path = None;
-                            self.image = None;
-                        }
-                    }
-                });
-            });
-        egui::CentralPanel::default().show(context, |ui| {
-            if self.project.is_none() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() * 0.3);
-                    ui.heading("No project open");
-                    ui.add_space(8.0);
-                    if ui.button("Create a new project…").clicked() {
-                        self.new_project_open = true;
-                    }
-                    if ui.button("Open an existing project…").clicked() {
-                        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                            self.load_project(path);
-                        }
-                    }
-                });
-                return;
-            }
-            let Some(part) = self.selected_part().cloned() else {
-                ui.centered_and_justified(|ui| ui.label("Choose or open a part"));
-                return;
-            };
-            ui.heading(format!("{} — {}", part.number, part.name));
-            ui.horizontal(|ui| {
-                for (title, tab) in [
-                    ("Info", Tab::Info),
-                    ("Files", Tab::Files),
-                    ("History", Tab::History),
-                    ("BOM", Tab::Bom),
-                    ("Viewer", Tab::Viewer),
-                ] {
-                    if ui.selectable_label(self.tab == tab, title).clicked() {
-                        self.tab = tab;
-                    }
-                }
-            });
-            ui.separator();
-            let Some(revision) = self.latest(&part.number) else {
-                ui.label("No revision metadata found");
-                return;
-            };
-            match self.tab {
-                Tab::Info => {
-                    ui.label(format!("Type: {:?}", part.kind));
-                    ui.label(format!("Description: {}", part.description));
-                    ui.label(format!("File stem: {}", part.file_stem));
-                    ui.label(format!("Latest: {} ({:?})", revision.id, revision.state));
-                    ui.label(format!("Created: {}", revision.created));
-                    ui.label(format!("Comment: {}", revision.comment));
-                }
-                Tab::Files => {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for file in &revision.files {
-                            ui.horizontal(|ui| {
-                                ui.label(&file.name);
-                                ui.label(format!(
-                                    "SHA-256 {}",
-                                    &file.sha256[..file.sha256.len().min(12)]
-                                ));
-                            });
-                        }
-                    });
-                }
-                Tab::History => {
-                    if let Some(project) = &self.project {
-                        if let Ok(revisions) = project.revisions(&part.number) {
-                            for item in revisions.into_iter().rev() {
-                                ui.label(format!(
-                                    "{} — {:?} — {}",
-                                    item.id, item.state, item.comment
-                                ));
-                            }
-                        }
-                    }
-                }
-                Tab::Bom => {
-                    if revision.bom.is_empty() {
-                        ui.label("No BOM entries");
-                    }
-                    for child in &revision.bom {
-                        ui.label(format!("{}  × {}", child.number, child.qty));
-                    }
-                }
-                Tab::Viewer => {
-                    let has_mesh = self.project.as_ref().is_some_and(|project| {
-                        project
-                            .revision_dir(&part.number, &revision.id)
-                            .join("model.3mf")
-                            .is_file()
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(!self.show_3d, "ISO PNG").clicked() {
-                            self.show_3d = false;
-                        }
-                        if has_mesh
-                            && ui
-                                .selectable_label(self.show_3d, "Interactive 3D")
-                                .clicked()
-                        {
-                            self.show_3d = true;
-                        }
-                    });
-                    if has_mesh && self.show_3d {
-                        if let Some(project) = &self.project {
-                            let path = project
-                                .revision_dir(&part.number, &revision.id)
-                                .join("model.3mf");
-                            viewer::show(ui, &path, &mut self.viewer_angle, &mut self.viewer_zoom);
-                        }
-                    } else {
-                        self.draw_preview(ui, context, &part.number, &revision);
-                    }
-                }
-            }
-        });
+            .default_width(260.0)
+            .show(context, |ui| self.part_list(ui, &mut actions));
+        egui::CentralPanel::default().show(context, |ui| self.details(ui, context, &mut actions));
+        self.dialogs(context);
+        for action in actions {
+            self.perform(action);
+        }
+    }
+}
+
+/// The last workspace per project is kept in `$XDG_CONFIG_HOME/rust-edm/workspaces.toml`,
+/// outside the project, so the project stays plain part folders.
+fn workspaces_file() -> Option<PathBuf> {
+    let config = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+    };
+    Some(config.join("rust-edm").join("workspaces.toml"))
+}
+
+fn read_workspaces(file: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|content| toml::from_str(&content).ok())
+        .unwrap_or_default()
+}
+
+fn project_key(project: &Path) -> String {
+    project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn remembered_workspace(project: &Path) -> Option<PathBuf> {
+    let workspaces = read_workspaces(&workspaces_file()?);
+    let workspace = PathBuf::from(workspaces.get(&project_key(project))?);
+    workspace.is_dir().then_some(workspace)
+}
+
+fn remember_workspace(project: &Path, workspace: &Path) {
+    let Some(file) = workspaces_file() else {
+        return;
+    };
+    let mut workspaces = read_workspaces(&file);
+    workspaces.insert(project_key(project), workspace.to_string_lossy().into_owned());
+    if let (Some(parent), Ok(content)) = (file.parent(), toml::to_string_pretty(&workspaces)) {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::write(&file, content);
+    }
+}
+
+fn configuration_label(configuration: &str) -> String {
+    match configuration {
+        "latest" => "Latest".to_owned(),
+        "released" => "Latest released".to_owned(),
+        other => other
+            .strip_prefix("baseline:")
+            .map_or(other.to_owned(), |name| format!("Baseline {name}")),
     }
 }
 
@@ -555,7 +1442,7 @@ fn folder_name_from(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::folder_name_from;
+    use super::{configuration_label, folder_name_from};
 
     #[test]
     fn derives_safe_project_folder_names() {
@@ -565,5 +1452,11 @@ mod tests {
         );
         assert_eq!(folder_name_from("../.."), "");
         assert_eq!(folder_name_from("TEL-Main"), "TEL-Main");
+    }
+
+    #[test]
+    fn labels_configurations() {
+        assert_eq!(configuration_label("released"), "Latest released");
+        assert_eq!(configuration_label("baseline:v1"), "Baseline v1");
     }
 }

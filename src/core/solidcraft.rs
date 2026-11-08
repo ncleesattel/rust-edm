@@ -1,6 +1,13 @@
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+
+const DESKTOP_ENTRY: &str = "io.tangencylabs.solidcraft.desktop";
 
 pub fn generate_previews(
     cli: impl AsRef<Path>,
@@ -97,4 +104,213 @@ fn run_in(cli: &Path, arguments: &[&str], working_directory: &Path) -> Result<()
 
 fn path_arg(path: &Path) -> Result<&str> {
     path.to_str().context("SolidCraft path is not valid UTF-8")
+}
+
+pub fn metadata_command(number: &str, revision: &str, description: &str) -> Value {
+    json!({
+        "command":"document.metadata.set",
+        "params":{"values":{"part_number":number,"revision":revision,"description":description}}
+    })
+}
+
+/// Creates an assembly file next to its components; each component is inserted at the origin.
+pub fn create_assembly_file(
+    cli: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    number: &str,
+    description: &str,
+    components: &[(PathBuf, String)],
+) -> Result<()> {
+    let output = output.as_ref();
+    let directory = output
+        .parent()
+        .context("assembly file has no parent folder")?;
+    let mut commands = Vec::new();
+    for (path, name) in components {
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("component file {} not found", path.display()))?;
+        commands.push(json!({
+            "command":"component.insert_design",
+            "params":{"path":path_arg(&path)?,"name":name}
+        }));
+    }
+    commands.push(metadata_command(number, "A.1", description));
+    run_script(cli, directory, &json!({ "commands": commands }), output)
+}
+
+/// Returns the SolidCraft desktop application command line, as given by its `.desktop` entry.
+pub fn detect_app() -> Option<String> {
+    let mut directories = Vec::new();
+    match std::env::var_os("XDG_DATA_HOME") {
+        Some(path) if !path.is_empty() => directories.push(PathBuf::from(path)),
+        _ => {
+            if let Some(home) = std::env::var_os("HOME") {
+                directories.push(PathBuf::from(home).join(".local/share"));
+            }
+        }
+    }
+    let data_dirs = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
+    directories.extend(data_dirs.split(':').map(PathBuf::from));
+    for directory in &directories {
+        let entry = directory.join("applications").join(DESKTOP_ENTRY);
+        if let Some(exec) = desktop_exec(&entry) {
+            return Some(exec);
+        }
+    }
+    for directory in &directories {
+        let Ok(entries) = fs::read_dir(directory.join("applications")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.contains("solidcraft") && name.ends_with(".desktop") {
+                if let Some(exec) = desktop_exec(&entry.path()) {
+                    return Some(exec);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn desktop_exec(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    let mut in_main_section = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_main_section = line == "[Desktop Entry]";
+        } else if in_main_section {
+            if let Some(exec) = line.strip_prefix("Exec=") {
+                let arguments = exec_arguments(exec);
+                if !arguments.is_empty() {
+                    return Some(exec.trim().to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Splits a desktop-entry style command line and drops field codes such as `%F`.
+pub fn exec_arguments(command: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    let mut characters = command.trim().chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            '\\' if quoted => {
+                if let Some(next) = characters.next() {
+                    current.push(next);
+                }
+            }
+            ' ' | '\t' if !quoted => {
+                if started {
+                    arguments.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            _ => {
+                current.push(character);
+                started = true;
+            }
+        }
+    }
+    if started {
+        arguments.push(current);
+    }
+    arguments
+        .into_iter()
+        .filter(|argument| !(argument.len() == 2 && argument.starts_with('%') && argument != "%%"))
+        .map(|argument| argument.replace("%%", "%"))
+        .collect()
+}
+
+/// Uses the configured application, or the one found through the desktop entry.
+pub fn resolve_app(configured: &str) -> Result<String> {
+    if !configured.trim().is_empty() {
+        return Ok(configured.trim().to_owned());
+    }
+    detect_app().context(
+        "SolidCraft application not found; set solidcraft_app in edm-project.toml to its program path",
+    )
+}
+
+/// Starts the SolidCraft desktop application with a file, without waiting for it to exit.
+pub fn open_in_app(app: &str, file: impl AsRef<Path>) -> Result<()> {
+    let file = file.as_ref();
+    ensure!(file.is_file(), "{} does not exist", file.display());
+    let arguments = exec_arguments(app);
+    let (program, rest) = arguments
+        .split_first()
+        .context("SolidCraft application command is empty")?;
+    spawn_detached(
+        Command::new(program)
+            .args(rest)
+            .arg(file)
+            .current_dir(file.parent().unwrap_or(Path::new("."))),
+    )
+    .with_context(|| format!("starting SolidCraft ({program})"))
+}
+
+/// Opens a file or folder with the desktop's default application.
+pub fn open_with_default(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    ensure!(path.exists(), "{} does not exist", path.display());
+    spawn_detached(Command::new("xdg-open").arg(path)).context("starting xdg-open")
+}
+
+fn spawn_detached(command: &mut Command) -> Result<()> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_desktop_exec_lines_and_drops_field_codes() {
+        assert_eq!(
+            exec_arguments("/opt/SolidCraft.AppImage %F"),
+            ["/opt/SolidCraft.AppImage"]
+        );
+        assert_eq!(
+            exec_arguments(r#""/opt/Solid Craft/app" --new-window %U 100%%"#),
+            ["/opt/Solid Craft/app", "--new-window", "100%"]
+        );
+        assert!(exec_arguments("  ").is_empty());
+    }
+
+    #[test]
+    fn reads_exec_from_the_desktop_entry_section_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let entry = temp.path().join("solidcraft.desktop");
+        fs::write(
+            &entry,
+            "[Desktop Entry]\nName=SolidCraft\nExec=/apps/solidcraft.AppImage %F\n[Desktop Action New]\nExec=/other\n",
+        )?;
+        assert_eq!(
+            desktop_exec(&entry).as_deref(),
+            Some("/apps/solidcraft.AppImage %F")
+        );
+        Ok(())
+    }
 }

@@ -21,6 +21,8 @@ pub struct ScDocument {
     pub revision: Option<String>,
     pub description: Option<String>,
     pub bom: Vec<super::model::BomEntry>,
+    /// Every linked file path, including files without a part number.
+    pub links: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -71,6 +73,11 @@ pub fn read_sc(path: impl AsRef<Path>) -> Result<ScDocument> {
     document_file.read_to_string(&mut contents)?;
     let document: Document =
         serde_json::from_str(&contents).context("parsing SolidCraft document.json")?;
+    let links = document
+        .links
+        .values()
+        .filter_map(|link| link.path.clone().or_else(|| link.file.clone()))
+        .collect();
     let mut quantities = BTreeMap::<String, u32>::new();
     let mut count_file = |file_name: &str| {
         if let Some(number) = part_number_from_path(file_name) {
@@ -113,12 +120,24 @@ pub fn read_sc(path: impl AsRef<Path>) -> Result<ScDocument> {
             .into_iter()
             .map(|(number, qty)| super::model::BomEntry { number, qty })
             .collect(),
+        links,
     })
 }
 
+/// Rewrites links whose path contains a part number found in `targets`.
 pub fn rewrite_links(
     path: impl AsRef<Path>,
     targets: &BTreeMap<String, LinkTarget>,
+) -> Result<usize> {
+    rewrite_links_with(path, |old_path| {
+        part_number_from_path(old_path).and_then(|number| targets.get(&number).cloned())
+    })
+}
+
+/// Rewrites every link for which `target` returns a new path and hash.
+pub fn rewrite_links_with(
+    path: impl AsRef<Path>,
+    mut target: impl FnMut(&str) -> Option<LinkTarget>,
 ) -> Result<usize> {
     let path = path.as_ref();
     let file = File::open(path)?;
@@ -143,10 +162,7 @@ pub fn rewrite_links(
                         .get("path")
                         .and_then(serde_json::Value::as_str)
                         .or_else(|| link.get("file").and_then(serde_json::Value::as_str));
-                    let Some(number) = old_path.and_then(part_number_from_path) else {
-                        continue;
-                    };
-                    let Some(target) = targets.get(&number) else {
+                    let Some(target) = old_path.and_then(&mut target) else {
                         continue;
                     };
                     let Some(link) = link.as_object_mut() else {
@@ -180,10 +196,10 @@ pub fn rewrite_links(
     Ok(rewritten)
 }
 
-fn part_number_from_path(value: &str) -> Option<String> {
+pub fn part_number_from_path(value: &str) -> Option<String> {
     for component in Path::new(value).components().rev() {
         let value = component.as_os_str().to_str()?;
-        let candidate = value.split('_').next()?;
+        let candidate = value.split(['_', '.']).next()?;
         if let Some((prefix, digits)) = candidate.split_once('-') {
             if prefix.len() >= 2
                 && prefix.chars().all(|c| c.is_ascii_alphabetic())
