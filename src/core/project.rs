@@ -471,6 +471,125 @@ impl Project {
         Ok(workspaces)
     }
 
+    /// Removes a lock whose workspace no longer holds the part (e.g. a deleted workspace folder).
+    pub fn clear_lock(&self, number: &str) -> Result<()> {
+        self.check_number(number)?;
+        let path = self.part_dir(number).join("lock.toml");
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Revisions of other parts whose parts list contains `number`, as `(number, revision)`.
+    pub fn where_used(&self, number: &str) -> Result<Vec<(String, String)>> {
+        self.check_number(number)?;
+        let mut users = Vec::new();
+        for part in self.list_parts()? {
+            if part.number == number {
+                continue;
+            }
+            for revision in self.revisions(&part.number)? {
+                let bom = self
+                    .effective_bom(&part.number, &revision)
+                    .unwrap_or_else(|_| revision.bom.clone());
+                if bom.iter().chain(&revision.bom).any(|child| child.number == number) {
+                    users.push((part.number.clone(), revision.id.clone()));
+                }
+            }
+        }
+        Ok(users)
+    }
+
+    /// Names of the saved baselines that contain `number`.
+    pub fn baselines_using(&self, number: &str) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        let directory = self.root.join("baselines");
+        if !directory.is_dir() {
+            return Ok(names);
+        }
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "toml") {
+                continue;
+            }
+            let baseline: super::model::Baseline = read_toml(&path)?;
+            if baseline.parts.iter().any(|part| part.number == number) {
+                names.push(baseline.name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Why a part cannot be deleted from the project, if anything prevents it (ignoring locks).
+    pub fn delete_blockers(&self, number: &str) -> Result<Vec<String>> {
+        let mut blockers = Vec::new();
+        let users = self.where_used(number)?;
+        if !users.is_empty() {
+            blockers.push(format!(
+                "it is used by {}",
+                users
+                    .iter()
+                    .map(|(number, revision)| format!("{number} {revision}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let baselines = self.baselines_using(number)?;
+        if !baselines.is_empty() {
+            blockers.push(format!("it is part of baseline {}", baselines.join(", ")));
+        }
+        Ok(blockers)
+    }
+
+    /// Deletes a part with all its revisions by moving its folder to `deleted/<number>_<time>`.
+    /// The folder can be moved back to `parts/<number>` to restore it; its number is not reused.
+    pub fn delete_part(&self, number: &str) -> Result<PathBuf> {
+        self.check_number(number)?;
+        if let Some(workspace) = self.lock_owner(number)? {
+            anyhow::bail!(
+                "{number} is checked out to {}; check it in or remove it from that workspace first",
+                workspace.display()
+            );
+        }
+        let blockers = self.delete_blockers(number)?;
+        ensure!(
+            blockers.is_empty(),
+            "{number} cannot be deleted because {}",
+            blockers.join(" and ")
+        );
+        let deleted = self.root.join("deleted");
+        fs::create_dir_all(&deleted)?;
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let mut target = deleted.join(format!("{number}_{stamp}"));
+        let mut counter = 1;
+        while target.exists() {
+            counter += 1;
+            target = deleted.join(format!("{number}_{stamp}-{counter}"));
+        }
+        fs::rename(self.part_dir(number), &target)
+            .with_context(|| format!("moving {number} to {}", target.display()))?;
+        Ok(target)
+    }
+
+    /// Numbers of parts that were deleted (moved to `deleted/`).
+    fn deleted_numbers(&self) -> Result<Vec<String>> {
+        let mut numbers = Vec::new();
+        let directory = self.root.join("deleted");
+        if !directory.is_dir() {
+            return Ok(numbers);
+        }
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path().join("part.toml");
+            if path.is_file() {
+                let part: Part = read_toml(&path)?;
+                numbers.push(part.number);
+            }
+        }
+        Ok(numbers)
+    }
+
     pub fn unlock_workspace(&self, number: &str, workspace: &Path) -> Result<()> {
         self.check_number(number)?;
         let path = self.part_dir(number).join("lock.toml");
@@ -531,10 +650,13 @@ impl Project {
 
     pub fn next_part_number(&self) -> Result<String> {
         let mut max_number = 0u64;
-        for part in self.list_parts()? {
-            if let Some(suffix) = part
-                .number
-                .strip_prefix(&format!("{}-", self.config.number_prefix))
+        let numbers = self
+            .list_parts()?
+            .into_iter()
+            .map(|part| part.number)
+            .chain(self.deleted_numbers()?);
+        for number in numbers {
+            if let Some(suffix) = number.strip_prefix(&format!("{}-", self.config.number_prefix))
             {
                 if let Ok(value) = suffix.parse::<u64>() {
                     max_number = max_number.max(value);

@@ -16,6 +16,8 @@ pub enum Icon {
     CheckOut,
     CheckIn,
     AddToWorkspace,
+    RemoveFromWorkspace,
+    Delete,
     Status,
     OpenSolidCraft,
     OpenFolder,
@@ -43,6 +45,10 @@ impl Icon {
             Icon::CheckOut => egui::include_image!("../../assets/icons/check-out.svg"),
             Icon::CheckIn => egui::include_image!("../../assets/icons/check-in.svg"),
             Icon::AddToWorkspace => egui::include_image!("../../assets/icons/add-to-workspace.svg"),
+            Icon::RemoveFromWorkspace => {
+                egui::include_image!("../../assets/icons/remove-from-workspace.svg")
+            }
+            Icon::Delete => egui::include_image!("../../assets/icons/delete.svg"),
             Icon::Status => egui::include_image!("../../assets/icons/status.svg"),
             Icon::OpenSolidCraft => egui::include_image!("../../assets/icons/open-solidcraft.svg"),
             Icon::OpenFolder => egui::include_image!("../../assets/icons/open-folder.svg"),

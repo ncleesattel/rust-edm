@@ -7,8 +7,8 @@ use rust_edm::core::{
     demo::create_telescope_demo,
     solidcraft::{detect_app, generate_previews, open_in_app, resolve_app},
     workspace::{
-        add_to_workspace, checkin, checkout, default_view_dir, new_assembly, open_read_only_view,
-        read_manifest, save_baseline, status,
+        add_to_workspace, checkin, checkout, default_view_dir, delete_part, new_assembly,
+        open_read_only_view, read_manifest, remove_from_workspace, save_baseline, status,
     },
 };
 
@@ -89,6 +89,26 @@ enum Command {
         workspace: PathBuf,
         #[arg(long, default_value = "latest")]
         config: String,
+    },
+    /// Remove a part from a workspace (its files and lock); the part stays in the project
+    RemoveFromWorkspace {
+        project: PathBuf,
+        number: String,
+        workspace: PathBuf,
+        /// Throw away changes that were not checked in
+        #[arg(long)]
+        discard: bool,
+    },
+    /// Delete a part or assembly; its folder is moved to <project>/deleted
+    Delete {
+        project: PathBuf,
+        number: String,
+        /// Also remove the part from this workspace
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Throw away workspace changes that were not checked in
+        #[arg(long)]
+        discard: bool,
     },
     /// Create an assembly from parts, e.g. --part TEL-0001 --part TEL-0006:4
     NewAssembly {
@@ -268,6 +288,24 @@ fn run() -> Result<()> {
                 workspace.display(),
                 manifest.entries.len()
             );
+        }
+        Command::RemoveFromWorkspace {
+            project,
+            number,
+            workspace,
+            discard,
+        } => {
+            remove_from_workspace(&Project::open(project)?, &number, &workspace, discard)?;
+            println!("Removed {number} from {}", workspace.display());
+        }
+        Command::Delete {
+            project,
+            number,
+            workspace,
+            discard,
+        } => {
+            let moved = delete_part(&Project::open(project)?, &number, workspace.as_deref(), discard)?;
+            println!("Deleted {number}; its files were moved to {}", moved.display());
         }
         Command::NewAssembly {
             project,

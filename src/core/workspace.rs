@@ -162,6 +162,136 @@ fn bring_into_workspace(
     Ok(manifest)
 }
 
+/// Removes a part from a workspace: deletes its workspace files, drops it from the manifest and
+/// releases its lock, so the next check-in neither stores nor re-registers it. Refused when another
+/// part of the workspace links to it, or when its workspace copy has changes that were not checked
+/// in (unless `discard_changes`). Parts it uses stay in the workspace.
+pub fn remove_from_workspace(
+    project: &Project,
+    number: &str,
+    workspace: impl AsRef<Path>,
+    discard_changes: bool,
+) -> Result<()> {
+    let workspace = workspace.as_ref();
+    let mut manifest = read_manifest(workspace)?;
+    let index = removable_entry(project, number, workspace, &manifest, discard_changes)?;
+    let entry = manifest.entries.remove(index);
+    for file in &entry.files {
+        let path = workspace.join(&file.workspace_name);
+        if path.is_file() {
+            set_writable(&path, true)?;
+            fs::remove_file(&path)
+                .with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    write_manifest(workspace, &manifest)?;
+    if project.lock_owner(number)? == Some(workspace.canonicalize()?) {
+        project.clear_lock(number)?;
+    }
+    Ok(())
+}
+
+/// The manifest index of `number`, after checking that it can be removed from the workspace.
+fn removable_entry(
+    project: &Project,
+    number: &str,
+    workspace: &Path,
+    manifest: &WorkspaceManifest,
+    discard_changes: bool,
+) -> Result<usize> {
+    ensure!(
+        manifest.project == project_root(project)?,
+        "workspace belongs to a different project"
+    );
+    let index = manifest
+        .entries
+        .iter()
+        .position(|entry| entry.number == number)
+        .with_context(|| format!("{number} is not in workspace {}", workspace.display()))?;
+    let parts = link_resolver(project, manifest)?;
+    let users: Vec<&str> = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.number != number)
+        .filter(|entry| {
+            entry
+                .model()
+                .and_then(|model| {
+                    read_sc_resolved(workspace.join(&model.workspace_name), &parts).ok()
+                })
+                .is_some_and(|document| document.bom.iter().any(|child| child.number == number))
+        })
+        .map(|entry| entry.number.as_str())
+        .collect();
+    ensure!(
+        users.is_empty(),
+        "{number} is used by {} in this workspace; remove it from that assembly or remove the assembly first",
+        users.join(", ")
+    );
+    if !discard_changes {
+        let entry = &manifest.entries[index];
+        let mut changed = Vec::new();
+        for file in &entry.files {
+            let path = workspace.join(&file.workspace_name);
+            if path.is_file() && (entry.revision.is_empty() || Project::hash_file(&path)? != file.sha256)
+            {
+                changed.push(file.workspace_name.as_str());
+            }
+        }
+        ensure!(
+            changed.is_empty(),
+            "{number} has changes in the workspace that were not checked in ({}); check them in first or discard them",
+            changed.join(", ")
+        );
+    }
+    Ok(index)
+}
+
+/// Deletes a part from the project (see [`Project::delete_part`]). Its copies in `workspace` and in
+/// the workspace it is checked out to are removed first; nothing changes if any of that is refused.
+pub fn delete_part(
+    project: &Project,
+    number: &str,
+    workspace: Option<&Path>,
+    discard_changes: bool,
+) -> Result<PathBuf> {
+    let blockers = project.delete_blockers(number)?;
+    ensure!(
+        blockers.is_empty(),
+        "{number} cannot be deleted because {}",
+        blockers.join(" and ")
+    );
+    let mut candidates = Vec::new();
+    if let Some(owner) = project.lock_owner(number)? {
+        candidates.push(owner);
+    }
+    if let Some(workspace) = workspace.filter(|workspace| is_workspace(workspace)) {
+        let workspace = workspace.canonicalize()?;
+        if !candidates.contains(&workspace) {
+            candidates.push(workspace);
+        }
+    }
+    let root = project_root(project)?;
+    let mut holding = Vec::new();
+    for candidate in candidates {
+        if !is_workspace(&candidate) {
+            continue;
+        }
+        let manifest = read_manifest(&candidate)?;
+        if manifest.project != root || manifest.entry(number).is_none() {
+            continue;
+        }
+        removable_entry(project, number, &candidate, &manifest, discard_changes)?;
+        holding.push(candidate);
+    }
+    for workspace in &holding {
+        remove_from_workspace(project, number, workspace, discard_changes)?;
+    }
+    // A lock left behind by a workspace that no longer holds the part.
+    project.clear_lock(number)?;
+    project.delete_part(number)
+}
+
 /// Copies a part tree into `destination` without locking anything, for viewing only.
 /// All files are read-only and no workspace manifest is written, so it cannot be checked in.
 pub fn open_read_only_view(
@@ -1388,6 +1518,88 @@ mod tests {
             project.latest_revision(&assembly.number)?.bom[0].number,
             "TEL-0001"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_parts_respects_assemblies_baselines_and_workspace_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let cube_source = temp.path().join("cube.sc");
+        write_sc(&cube_source, r#"{"metadata":{}}"#)?;
+        let cube = project.create_part("Cube", PartKind::Part, "TEL-0001_cube", "", &[cube_source])?;
+        let assembly_document =
+            r#"{"links":{"1":{"path":"TEL-0001_cube.sc"}},"occurrences":[{"component":1}]}"#;
+        let assembly_source = temp.path().join("assy.sc");
+        write_sc(&assembly_source, assembly_document)?;
+        let assembly = project.create_part(
+            "Assy",
+            PartKind::Assembly,
+            "TEL-0002_assy",
+            "",
+            &[assembly_source],
+        )?;
+        let workspace = temp.path().join("workspace");
+        checkout(&project, &assembly.number, &workspace, "latest")?;
+
+        let error = delete_part(&project, &cube.number, Some(&workspace), false).unwrap_err();
+        assert!(format!("{error:#}").contains("used by TEL-0002 A.1"));
+        let error = remove_from_workspace(&project, &cube.number, &workspace, false).unwrap_err();
+        assert!(format!("{error:#}").contains("used by TEL-0002 in this workspace"));
+        assert!(workspace.join("TEL-0001_cube.sc").is_file());
+
+        write_sc(
+            &workspace.join("TEL-0002_assy.sc"),
+            r#"{"metadata":{"description":"edited"},"links":{"1":{"path":"TEL-0001_cube.sc"}},"occurrences":[{"component":1}]}"#,
+        )?;
+        let error = delete_part(&project, &assembly.number, Some(&workspace), false).unwrap_err();
+        assert!(format!("{error:#}").contains("not checked in"));
+        assert!(project.part(&assembly.number).is_ok());
+        assert!(workspace.join("TEL-0002_assy.sc").is_file());
+        assert!(project.lock_owner(&assembly.number)?.is_some());
+
+        let moved = delete_part(&project, &assembly.number, Some(&workspace), true)?;
+        assert!(moved.starts_with(project.root().join("deleted")));
+        assert!(moved.join("A.1").join("model.sc").is_file());
+        assert!(project.part(&assembly.number).is_err());
+        assert!(!workspace.join("TEL-0002_assy.sc").exists());
+        assert!(read_manifest(&workspace)?.entry(&assembly.number).is_none());
+        assert!(project.where_used(&cube.number)?.is_empty());
+
+        save_baseline(&project, "v1", &workspace)?;
+        let error = delete_part(&project, &cube.number, Some(&workspace), false).unwrap_err();
+        assert!(format!("{error:#}").contains("baseline v1"));
+        fs::remove_file(project.root().join("baselines").join("v1.toml"))?;
+
+        delete_part(&project, &cube.number, Some(&workspace), false)?;
+        assert!(project.list_parts()?.is_empty());
+        assert!(read_manifest(&workspace)?.entries.is_empty());
+        assert!(!workspace.join("TEL-0001_cube.sc").exists());
+        assert!(checkin(&project, &workspace)?.is_empty());
+        assert!(project.list_parts()?.is_empty());
+        assert_eq!(project.next_part_number()?, "TEL-0003");
+        Ok(())
+    }
+
+    #[test]
+    fn removing_from_a_workspace_keeps_the_part_in_the_project() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let source = temp.path().join("cube.sc");
+        write_sc(&source, r#"{"metadata":{}}"#)?;
+        let cube = project.create_part("Cube", PartKind::Part, "TEL-0001_cube", "", &[source])?;
+        project.release(&cube.number, "A.1")?;
+        let workspace = temp.path().join("workspace");
+        checkout(&project, &cube.number, &workspace, "latest")?;
+        remove_from_workspace(&project, &cube.number, &workspace, false)?;
+        assert!(project.lock_owner(&cube.number)?.is_none());
+        assert!(!workspace.join("TEL-0001_cube.sc").exists());
+        assert!(checkin(&project, &workspace)?.is_empty());
+        assert_eq!(project.list_parts()?.len(), 1);
+
+        // Released revisions do not prevent deleting a part.
+        delete_part(&project, &cube.number, None, false)?;
+        assert!(project.list_parts()?.is_empty());
         Ok(())
     }
 

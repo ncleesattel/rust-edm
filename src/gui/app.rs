@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -9,8 +9,9 @@ use rust_edm::core::{
     Part, PartKind, Project, ProjectConfig, Revision, RevisionState,
     solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
     workspace::{
-        add_to_workspace, baselines, checkin, checkout, default_view_dir, is_workspace,
-        new_assembly, open_read_only_view, read_manifest, save_baseline, status,
+        add_to_workspace, baselines, checkin, checkout, default_view_dir, delete_part,
+        is_workspace, new_assembly, open_read_only_view, read_manifest, remove_from_workspace,
+        save_baseline, status,
     },
 };
 
@@ -52,6 +53,8 @@ enum Action {
     CheckOut,
     AddToWorkspace,
     CheckIn,
+    RemoveFromWorkspace,
+    Delete,
     Status,
     OpenInSolidCraft,
     OpenWorkspaceFolder,
@@ -78,6 +81,18 @@ struct Enabled {
     workspace: bool,
     checked_out_here: bool,
     locked: bool,
+    in_workspace: bool,
+}
+
+/// Confirmation for deleting a part from the project or removing it from the workspace.
+struct RemovalDialog {
+    number: String,
+    title: String,
+    delete: bool,
+    discard: bool,
+    blockers: Vec<String>,
+    notes: Vec<String>,
+    error: Option<String>,
 }
 
 pub struct EdmApp {
@@ -89,6 +104,8 @@ pub struct EdmApp {
     ribbon_tab: RibbonTab,
     message: String,
     workspace: Option<PathBuf>,
+    /// Part numbers recorded in the current workspace.
+    workspace_parts: BTreeSet<String>,
     configuration: String,
     baselines: Vec<String>,
     image_path: Option<PathBuf>,
@@ -117,6 +134,7 @@ pub struct EdmApp {
     new_assembly_launch: bool,
     baseline_name: Option<String>,
     open_choice: Option<String>,
+    removal: Option<RemovalDialog>,
     status_rows: Option<Vec<(String, bool)>>,
 }
 
@@ -132,6 +150,7 @@ impl EdmApp {
             ribbon_tab: RibbonTab::Project,
             message: "Create a new project or open an existing project folder to begin".to_owned(),
             workspace: None,
+            workspace_parts: BTreeSet::new(),
             configuration: "latest".to_owned(),
             baselines: Vec::new(),
             image_path: None,
@@ -160,6 +179,7 @@ impl EdmApp {
             new_assembly_launch: true,
             baseline_name: None,
             open_choice: None,
+            removal: None,
             status_rows: None,
         };
         if let Some(path) = app.project_path.clone() {
@@ -190,6 +210,7 @@ impl EdmApp {
                             .or_else(|| remembered_workspace(project.root()));
                     }
                 }
+                self.reload_workspace_parts();
             }
             Err(error) => self.message = format!("Could not open project: {error:#}"),
         }
@@ -217,6 +238,7 @@ impl EdmApp {
             Err(error) => self.message = format!("Could not read parts: {error:#}"),
         }
         self.baselines = baselines(project).unwrap_or_default();
+        self.reload_workspace_parts();
         if !self
             .selected
             .as_ref()
@@ -224,6 +246,73 @@ impl EdmApp {
         {
             self.selected = self.parts.first().map(|row| row.part.number.clone());
         }
+    }
+
+    fn reload_workspace_parts(&mut self) {
+        self.workspace_parts = self
+            .workspace
+            .as_ref()
+            .filter(|workspace| is_workspace(workspace))
+            .and_then(|workspace| read_manifest(workspace).ok())
+            .map(|manifest| manifest.entries.into_iter().map(|entry| entry.number).collect())
+            .unwrap_or_default();
+    }
+
+    /// Prepares the confirmation for deleting (`delete`) or removing the part from the workspace.
+    fn ask_removal(&mut self, number: &str, delete: bool) {
+        let (Some(project), Some(row)) = (
+            &self.project,
+            self.parts.iter().find(|row| row.part.number == number),
+        ) else {
+            return;
+        };
+        let kind = match row.part.kind {
+            PartKind::Part => "part",
+            PartKind::Assembly => "assembly",
+        };
+        let mut blockers = Vec::new();
+        let mut notes = Vec::new();
+        let in_workspace = self.workspace_parts.contains(number);
+        if delete {
+            match project.delete_blockers(number) {
+                Ok(found) => blockers = found,
+                Err(error) => blockers.push(format!("the project could not be checked: {error:#}")),
+            }
+            let revisions = project.revisions(number).unwrap_or_default();
+            notes.push(format!(
+                "All {} revision(s) are moved to {}; move the folder back to parts/ to restore it. Its number is not reused.",
+                revisions.len(),
+                project.root().join("deleted").display()
+            ));
+            let released: Vec<&str> = revisions
+                .iter()
+                .filter(|revision| revision.state == RevisionState::Released)
+                .map(|revision| revision.id.as_str())
+                .collect();
+            if !released.is_empty() {
+                notes.push(format!("Warning: released revision(s) {} are deleted too.", released.join(", ")));
+            }
+            if let Some(lock) = row.lock.as_ref().filter(|lock| Some(*lock) != self.workspace.as_ref()) {
+                notes.push(format!("It is checked out to {}; its copy there is removed too.", lock.display()));
+            }
+            if in_workspace {
+                notes.push("Its files in the current workspace are removed too.".to_owned());
+            }
+        } else {
+            notes.push(format!(
+                "Its files are removed from {} and its lock is released. The {kind} stays in the project, and parts it uses stay in the workspace.",
+                self.workspace.as_ref().map_or("the workspace".to_owned(), |path| path.display().to_string())
+            ));
+        }
+        self.removal = Some(RemovalDialog {
+            number: number.to_owned(),
+            title: format!("{number} {} ({kind})", row.part.name),
+            delete,
+            discard: false,
+            blockers,
+            notes,
+            error: None,
+        });
     }
 
     fn new_project_target(&self) -> Option<PathBuf> {
@@ -278,6 +367,8 @@ impl EdmApp {
             enabled.part = true;
             enabled.locked = row.lock.is_some();
             enabled.checked_out_here = row.lock.is_some() && row.lock == self.workspace;
+            enabled.in_workspace =
+                self.workspace.is_some() && self.workspace_parts.contains(&row.part.number);
             if let Some(latest) = &row.latest {
                 enabled.in_work = latest.state == RevisionState::InWork && row.lock.is_none();
                 enabled.revisable = latest.state != RevisionState::InWork && row.lock.is_none();
@@ -322,6 +413,7 @@ impl EdmApp {
         }
         self.message = format!("Workspace: {}", folder.display());
         self.workspace = Some(folder);
+        self.reload_workspace_parts();
     }
 
     fn launch(&mut self, path: &Path) {
@@ -502,6 +594,16 @@ impl EdmApp {
                 };
                 self.reload();
             }
+            Action::RemoveFromWorkspace => {
+                if let Some(number) = number {
+                    self.ask_removal(&number, false);
+                }
+            }
+            Action::Delete => {
+                if let Some(number) = number {
+                    self.ask_removal(&number, true);
+                }
+            }
             Action::Status => {
                 let Some(workspace) = self.workspace.clone() else {
                     return;
@@ -654,6 +756,12 @@ impl EdmApp {
                         Action::Release,
                     );
                 });
+                ribbon::group(ui, "Remove", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::Delete, "Delete", on.part, "Delete the part or assembly from the project (moved to the deleted folder)"),
+                        Action::Delete,
+                    );
+                });
                 ribbon::group(ui, "SolidCraft", |ui| {
                     push(
                         ribbon::large_button(ui, Icon::OpenSolidCraft, "Open in SolidCraft", on.part, "Open the selected part in SolidCraft"),
@@ -704,6 +812,10 @@ impl EdmApp {
                         ribbon::large_button(ui, Icon::CheckIn, "Check in", on.workspace, "Store changed files and register new SolidCraft files as parts"),
                         Action::CheckIn,
                     );
+                    push(
+                        ribbon::large_button(ui, Icon::RemoveFromWorkspace, "Remove from workspace", on.in_workspace, "Remove the part's files from the workspace and release its lock; it stays in the project"),
+                        Action::RemoveFromWorkspace,
+                    );
                 });
                 ribbon::group(ui, "SolidCraft", |ui| {
                     push(
@@ -747,6 +859,7 @@ impl EdmApp {
         ui.heading("Parts");
         ui.separator();
         let mut clicked = None;
+        let workspace_parts = &self.workspace_parts;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for row in &self.parts {
                 let selected = self.selected.as_deref() == Some(&row.part.number);
@@ -787,6 +900,8 @@ impl EdmApp {
                         (Icon::AssemblyNew, "New assembly with this part", Action::NewAssembly, true),
                         (Icon::Revise, "Revise", Action::Revise, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state != RevisionState::InWork)),
                         (Icon::Release, "Release", Action::Release, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state == RevisionState::InWork)),
+                        (Icon::RemoveFromWorkspace, "Remove from workspace", Action::RemoveFromWorkspace, workspace_parts.contains(&row.part.number)),
+                        (Icon::Delete, "Delete…", Action::Delete, true),
                     ];
                     for (icon, label, action, enabled) in items {
                         if ui
@@ -977,7 +1092,90 @@ impl EdmApp {
         self.new_assembly_dialog(context);
         self.baseline_dialog(context);
         self.open_choice_dialog(context);
+        self.removal_dialog(context);
         self.status_window(context);
+    }
+
+    fn removal_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.removal.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let title = if dialog.delete { "Delete" } else { "Remove from workspace" };
+        let warning = egui::Color32::from_rgb(198, 40, 40);
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(context, |ui| {
+                ui.label(egui::RichText::new(&dialog.title).strong());
+                ui.add_space(4.0);
+                for blocker in &dialog.blockers {
+                    ui.label(egui::RichText::new(format!("Cannot delete: {blocker}.")).color(warning));
+                }
+                if !dialog.blockers.is_empty() {
+                    ui.label("Remove it from those assemblies (check them in without it) or delete the baselines first.");
+                }
+                for note in &dialog.notes {
+                    ui.label(note);
+                }
+                ui.checkbox(&mut dialog.discard, "Discard workspace changes that were not checked in");
+                if let Some(error) = &dialog.error {
+                    ui.label(egui::RichText::new(error).color(warning));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (icon, label) = if dialog.delete {
+                        (Icon::Delete, "Delete")
+                    } else {
+                        (Icon::RemoveFromWorkspace, "Remove")
+                    };
+                    if ui
+                        .add_enabled(dialog.blockers.is_empty(), egui::Button::image_and_text(icon.image(18.0), label))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !confirm {
+            self.removal = Some(dialog);
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        let number = dialog.number.clone();
+        let result = if dialog.delete {
+            delete_part(project, &number, self.workspace.as_deref(), dialog.discard).map(|moved| {
+                format!("Deleted {}; its files were moved to {}", dialog.title, moved.display())
+            })
+        } else {
+            match &self.workspace {
+                Some(workspace) => remove_from_workspace(project, &number, workspace, dialog.discard)
+                    .map(|()| format!("Removed {} from the workspace", dialog.title)),
+                None => Err(anyhow::anyhow!("choose a workspace first")),
+            }
+        };
+        match result {
+            Ok(message) => {
+                self.message = message;
+                self.reload();
+            }
+            Err(error) => {
+                self.message = format!("{title} failed: {error:#}");
+                dialog.error = Some(format!("{error:#}"));
+                self.removal = Some(dialog);
+            }
+        }
     }
 
     fn new_project_dialog(&mut self, context: &egui::Context) {
