@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
     path::Path,
@@ -62,7 +62,74 @@ struct Feature {
     file: Option<String>,
 }
 
+/// Maps SolidCraft link paths to the numbers of existing project parts. File names are not
+/// required to start with the part number: a part's file stem (e.g. `Cube.sc`) and the project
+/// revision folders (`../../TEL-0001/A.1/model.sc`) are recognised as well.
+#[derive(Clone, Debug, Default)]
+pub struct PartResolver {
+    files: BTreeMap<String, String>,
+    numbers: BTreeSet<String>,
+}
+
+impl PartResolver {
+    /// Registers a part and its model file name `<file_stem>.sc`.
+    pub fn add_part(&mut self, number: &str, file_stem: &str) {
+        self.numbers.insert(number.to_owned());
+        self.add_file(&format!("{file_stem}.sc"), number);
+    }
+
+    /// Registers another file name (e.g. a workspace copy) for a part.
+    pub fn add_file(&mut self, file_name: &str, number: &str) {
+        self.numbers.insert(number.to_owned());
+        self.files.insert(file_name.to_owned(), number.to_owned());
+    }
+
+    pub fn contains(&self, number: &str) -> bool {
+        self.numbers.contains(number)
+    }
+
+    /// The part number a link path points to, if it is a project part.
+    pub fn resolve(&self, link: &str) -> Option<String> {
+        let path = Path::new(link);
+        let component_name = |path: Option<&Path>| {
+            path.and_then(|path| path.file_name())
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        };
+        // A project revision folder: <number>/<revision>/model.sc
+        if let Some(number) = component_name(path.parent().and_then(Path::parent)) {
+            if self.numbers.contains(&number) {
+                return Some(number);
+            }
+        }
+        if let Some(number) = component_name(Some(path)).and_then(|name| self.files.get(&name)) {
+            return Some(number.clone());
+        }
+        for component in path.components().rev() {
+            if let Some(value) = component.as_os_str().to_str() {
+                if self.numbers.contains(value) {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+        part_number_from_path(link).filter(|number| self.numbers.contains(number))
+    }
+}
+
+/// Reads a SolidCraft file; part numbers of links are guessed from their file names.
 pub fn read_sc(path: impl AsRef<Path>) -> Result<ScDocument> {
+    read_sc_with(path, part_number_from_path)
+}
+
+/// Reads a SolidCraft file, mapping links to part numbers with the project's parts.
+pub fn read_sc_resolved(path: impl AsRef<Path>, parts: &PartResolver) -> Result<ScDocument> {
+    read_sc_with(path, |link| parts.resolve(link))
+}
+
+fn read_sc_with(
+    path: impl AsRef<Path>,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Result<ScDocument> {
     let file = File::open(path.as_ref())
         .with_context(|| format!("opening {}", path.as_ref().display()))?;
     let mut archive = ZipArchive::new(file).context("reading SolidCraft archive")?;
@@ -80,7 +147,7 @@ pub fn read_sc(path: impl AsRef<Path>) -> Result<ScDocument> {
         .collect();
     let mut quantities = BTreeMap::<String, u32>::new();
     let mut count_file = |file_name: &str| {
-        if let Some(number) = part_number_from_path(file_name) {
+        if let Some(number) = resolve(file_name) {
             *quantities.entry(number).or_default() += 1;
         }
     };
@@ -105,7 +172,7 @@ pub fn read_sc(path: impl AsRef<Path>) -> Result<ScDocument> {
         for feature in &document.features {
             if feature.kind.as_deref() == Some("import") {
                 if let Some(path) = &feature.file {
-                    if let Some(number) = part_number_from_path(path) {
+                    if let Some(number) = resolve(path) {
                         *quantities.entry(number).or_default() += 1;
                     }
                 }
@@ -131,6 +198,19 @@ pub fn rewrite_links(
 ) -> Result<usize> {
     rewrite_links_with(path, |old_path| {
         part_number_from_path(old_path).and_then(|number| targets.get(&number).cloned())
+    })
+}
+
+/// Rewrites links that point to a project part found in `targets`.
+pub fn rewrite_part_links(
+    path: impl AsRef<Path>,
+    parts: &PartResolver,
+    targets: &BTreeMap<String, LinkTarget>,
+) -> Result<usize> {
+    rewrite_links_with(path, |old_path| {
+        parts
+            .resolve(old_path)
+            .and_then(|number| targets.get(&number).cloned())
     })
 }
 
@@ -219,6 +299,26 @@ mod tests {
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     use super::*;
+
+    #[test]
+    fn resolver_maps_links_to_existing_parts_only() {
+        let mut parts = PartResolver::default();
+        parts.add_part("TEL-0001", "Cube-0001");
+        parts.add_part("TEL-0002", "Cube");
+        parts.add_part("TEL-0003", "TEL-0003_bracket");
+        parts.add_file("ball copy.sc", "TEL-0002");
+        assert_eq!(parts.resolve("Cube-0001.sc").as_deref(), Some("TEL-0001"));
+        assert_eq!(parts.resolve("/home/me/ws/Cube.sc").as_deref(), Some("TEL-0002"));
+        assert_eq!(parts.resolve("ball copy.sc").as_deref(), Some("TEL-0002"));
+        assert_eq!(
+            parts.resolve("../../TEL-0001/A.2/model.sc").as_deref(),
+            Some("TEL-0001")
+        );
+        assert_eq!(parts.resolve("TEL-0003_bracket.sc").as_deref(), Some("TEL-0003"));
+        assert_eq!(parts.resolve("TEL-0003_old_name.sc").as_deref(), Some("TEL-0003"));
+        assert_eq!(parts.resolve("TEL-0009_unknown.sc"), None);
+        assert_eq!(parts.resolve("Sphere-0001.sc"), None);
+    }
 
     #[test]
     fn reads_metadata_and_counts_assembly_occurrences() -> Result<()> {

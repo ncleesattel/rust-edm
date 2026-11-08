@@ -117,8 +117,9 @@ impl Project {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sc"))
         });
+        let parts = self.part_resolver()?;
         let bom = model_source
-            .and_then(|source| super::scfile::read_sc(source).ok())
+            .and_then(|source| super::scfile::read_sc_resolved(source, &parts).ok())
             .map(|document| document.bom)
             .unwrap_or_default();
         if model_source.is_some() {
@@ -204,6 +205,39 @@ impl Project {
         Ok(parts)
     }
 
+    /// Maps SolidCraft link paths to the parts of this project.
+    pub fn part_resolver(&self) -> Result<super::scfile::PartResolver> {
+        let mut resolver = super::scfile::PartResolver::default();
+        for part in self.list_parts()? {
+            resolver.add_part(&part.number, &part.file_stem);
+        }
+        Ok(resolver)
+    }
+
+    /// The parts list of a revision. Lists stored by older versions may name parts that do not
+    /// exist (guessed from file names); those are worked out again from the stored model.
+    pub fn effective_bom(
+        &self,
+        number: &str,
+        revision: &Revision,
+    ) -> Result<Vec<super::model::BomEntry>> {
+        let parts = self.part_resolver()?;
+        if revision.bom.iter().all(|child| parts.contains(&child.number)) {
+            return Ok(revision.bom.clone());
+        }
+        let Some(model) = revision
+            .files
+            .iter()
+            .find(|file| file.name.to_ascii_lowercase().ends_with(".sc"))
+        else {
+            return Ok(Vec::new());
+        };
+        let model = self.revision_dir(number, &revision.id).join(&model.name);
+        Ok(super::scfile::read_sc_resolved(&model, &parts)
+            .with_context(|| format!("reading the parts list of {number} {}", revision.id))?
+            .bom)
+    }
+
     pub fn latest_revision(&self, number: &str) -> Result<Revision> {
         self.revisions(number)?
             .into_iter()
@@ -231,7 +265,7 @@ impl Project {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sc"))
         }) {
-            if let Ok(document) = super::scfile::read_sc(model_source) {
+            if let Ok(document) = super::scfile::read_sc_resolved(model_source, &self.part_resolver()?) {
                 revision.bom = document.bom;
             }
             self.generate_revision_previews(&rev_dir, &mut revision.files);

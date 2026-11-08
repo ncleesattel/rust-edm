@@ -238,7 +238,7 @@ fn run() -> Result<()> {
                     revision.files.len(),
                     revision.comment
                 );
-                for child in revision.bom {
+                for child in project.effective_bom(&number, &revision)? {
                     println!("    {} × {}", child.number, child.qty);
                 }
             }

@@ -8,7 +8,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::project::{read_toml, set_writable, write_toml};
-use super::scfile::{LinkTarget, part_number_from_path, read_sc, rewrite_links, rewrite_links_with};
+use super::scfile::{
+    LinkTarget, PartResolver, part_number_from_path, read_sc, read_sc_resolved, rewrite_links_with,
+    rewrite_part_links,
+};
 use super::{Baseline, BaselinePart, Part, PartKind, Project, Revision, RevisionState};
 
 const MANIFEST: &str = ".edm/workspace.toml";
@@ -99,6 +102,19 @@ fn write_manifest(workspace: &Path, manifest: &WorkspaceManifest) -> Result<()> 
     write_toml(&workspace.join(MANIFEST), manifest)
 }
 
+/// Maps link paths to parts by their project file stems and their workspace file names.
+fn link_resolver(project: &Project, manifest: &WorkspaceManifest) -> Result<PartResolver> {
+    let mut parts = project.part_resolver()?;
+    for entry in &manifest.entries {
+        for file in &entry.files {
+            if is_model(&file.workspace_name) {
+                parts.add_file(&file.workspace_name, &entry.number);
+            }
+        }
+    }
+    Ok(parts)
+}
+
 /// Checks a part and everything it uses out into a workspace and locks them for editing.
 /// A workspace that already belongs to the same project is extended, not replaced.
 pub fn checkout(
@@ -140,7 +156,7 @@ fn bring_into_workspace(
         &mut manifest,
         &mut BTreeSet::new(),
     );
-    relink_entries(&mut manifest, first_new, workspace)?;
+    relink_entries(project, &mut manifest, first_new, workspace)?;
     write_manifest(workspace, &manifest)?;
     result?;
     Ok(manifest)
@@ -177,7 +193,7 @@ pub fn open_read_only_view(
         &mut manifest,
         &mut BTreeSet::new(),
     )?;
-    relink_entries(&mut manifest, 0, destination)?;
+    relink_entries(project, &mut manifest, 0, destination)?;
     for entry in &manifest.entries {
         for file in &entry.files {
             set_writable(&destination.join(&file.workspace_name), false)?;
@@ -220,7 +236,8 @@ fn checkout_part(
             project.lock_workspace(number, workspace)?;
         }
         if !revision.is_empty() {
-            for child in project.revision(number, &revision)?.bom {
+            let revision = project.revision(number, &revision)?;
+            for child in project.effective_bom(number, &revision)? {
                 checkout_part(
                     project,
                     &child.number,
@@ -261,7 +278,7 @@ fn checkout_part(
         });
     }
     manifest.entries.push(entry);
-    for child in revision.bom {
+    for child in project.effective_bom(number, &revision)? {
         checkout_part(
             project,
             &child.number,
@@ -276,9 +293,15 @@ fn checkout_part(
 }
 
 /// Points the links of newly copied entries at the flat workspace file names.
-fn relink_entries(manifest: &mut WorkspaceManifest, first: usize, workspace: &Path) -> Result<()> {
+fn relink_entries(
+    project: &Project,
+    manifest: &mut WorkspaceManifest,
+    first: usize,
+    workspace: &Path,
+) -> Result<()> {
+    let parts = link_resolver(project, manifest)?;
     for index in (first..manifest.entries.len()).rev() {
-        if rewrite_workspace_entry_links(manifest, index, workspace)? > 0 {
+        if rewrite_workspace_entry_links(&parts, manifest, index, workspace)? > 0 {
             if let Some(model) = manifest.entries[index]
                 .files
                 .iter_mut()
@@ -488,7 +511,9 @@ pub fn new_assembly(
         "project numbering changed while creating the assembly"
     );
     let stored_model = project.revision_dir(&part.number, "A.1").join("model.sc");
-    if rewrite_links(&stored_model, &project_link_targets(project, &manifest)?)? > 0 {
+    let parts = link_resolver(project, &manifest)?;
+    let targets = project_link_targets(project, &manifest)?;
+    if rewrite_part_links(&stored_model, &parts, &targets)? > 0 {
         let revision = project.revision(&part.number, "A.1")?;
         project.update_revision(&part.number, &revision)?;
     }
@@ -616,12 +641,13 @@ fn add_linked_parts(
     workspace: &Path,
     manifest: &mut WorkspaceManifest,
 ) -> Result<usize> {
+    let parts = link_resolver(project, manifest)?;
     let mut missing = BTreeSet::new();
     for entry in &manifest.entries {
         let Some(model) = entry.model() else {
             continue;
         };
-        let Ok(document) = read_sc(workspace.join(&model.workspace_name)) else {
+        let Ok(document) = read_sc_resolved(workspace.join(&model.workspace_name), &parts) else {
             continue;
         };
         for child in document.bom {
@@ -646,12 +672,17 @@ fn add_linked_parts(
             &mut visited,
         )?;
     }
-    relink_entries(manifest, first_new, workspace)?;
+    relink_entries(project, manifest, first_new, workspace)?;
     Ok(manifest.entries.len() - first_new)
 }
 
 /// Entry indices ordered so that every part comes before the assemblies that use it.
-fn checkin_order(project: &Project, workspace: &Path, manifest: &WorkspaceManifest) -> Vec<usize> {
+fn checkin_order(
+    project: &Project,
+    parts: &PartResolver,
+    workspace: &Path,
+    manifest: &WorkspaceManifest,
+) -> Vec<usize> {
     let index_of: BTreeMap<&str, usize> = manifest
         .entries
         .iter()
@@ -664,7 +695,9 @@ fn checkin_order(project: &Project, workspace: &Path, manifest: &WorkspaceManife
         .map(|entry| {
             let bom = entry
                 .model()
-                .and_then(|model| read_sc(workspace.join(&model.workspace_name)).ok())
+                .and_then(|model| {
+                    read_sc_resolved(workspace.join(&model.workspace_name), parts).ok()
+                })
                 .map(|document| document.bom)
                 .or_else(|| {
                     project
@@ -709,9 +742,10 @@ pub fn checkin(project: &Project, workspace: impl AsRef<Path>) -> Result<Vec<Rev
         write_manifest(workspace, &manifest)?;
     }
     added?;
+    let parts = link_resolver(project, &manifest)?;
     let mut updated = Vec::new();
-    for index in checkin_order(project, workspace, &manifest) {
-        let _ = rewrite_workspace_entry_links(&manifest, index, workspace)?;
+    for index in checkin_order(project, &parts, workspace, &manifest) {
+        let _ = rewrite_workspace_entry_links(&parts, &manifest, index, workspace)?;
         let mut entry = manifest.entries[index].clone();
         let part = project.part(&entry.number)?;
         let previous = if entry.revision.is_empty() {
@@ -725,7 +759,7 @@ pub fn checkin(project: &Project, workspace: impl AsRef<Path>) -> Result<Vec<Rev
             .unwrap_or_default();
         let model = entry.model().cloned();
         let (bom, parsed_bom) = if let Some(model) = &model {
-            match read_sc(workspace.join(&model.workspace_name)) {
+            match read_sc_resolved(workspace.join(&model.workspace_name), &parts) {
                 Ok(document) => (document.bom, true),
                 Err(_) => (previous_bom.clone(), false),
             }
@@ -778,7 +812,7 @@ pub fn checkin(project: &Project, workspace: impl AsRef<Path>) -> Result<Vec<Rev
                 .join(format!("{}-project-links.sc", entry.number));
             fs::copy(workspace.join(&model.workspace_name), &temporary_model)?;
             let targets = project_link_targets(project, &manifest)?;
-            if rewrite_links(&temporary_model, &targets).unwrap_or_default() > 0 {
+            if rewrite_part_links(&temporary_model, &parts, &targets).unwrap_or_default() > 0 {
                 if let Some(source) = files
                     .iter_mut()
                     .find(|(_, name)| name == &model.project_name)
@@ -830,6 +864,7 @@ pub fn checkin(project: &Project, workspace: impl AsRef<Path>) -> Result<Vec<Rev
 }
 
 fn rewrite_workspace_entry_links(
+    parts: &PartResolver,
     manifest: &WorkspaceManifest,
     index: usize,
     workspace: &Path,
@@ -842,7 +877,7 @@ fn rewrite_workspace_entry_links(
         return Ok(0);
     };
     let targets = workspace_link_targets(manifest, workspace)?;
-    match rewrite_links(workspace.join(&model.workspace_name), &targets) {
+    match rewrite_part_links(workspace.join(&model.workspace_name), parts, &targets) {
         Ok(count) => Ok(count),
         Err(error) => {
             eprintln!(
@@ -1252,6 +1287,107 @@ mod tests {
         assert!(!is_workspace(&view));
         assert!(checkin(&project, &view).is_err());
         assert_eq!(project.locked_workspaces()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn assemblies_of_parts_whose_file_names_do_not_start_with_their_number() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let cube_source = temp.path().join("Cube-0001.sc");
+        write_sc(&cube_source, r#"{"metadata":{}}"#)?;
+        let cube = project.create_part("Cube", PartKind::Part, "Cube-0001", "", &[cube_source])?;
+        let ball_source = temp.path().join("Cube.sc");
+        write_sc(&ball_source, r#"{"metadata":{}}"#)?;
+        let ball = project.create_part("Ball", PartKind::Part, "Cube", "", &[ball_source])?;
+
+        let workspace = temp.path().join("workspace");
+        add_to_workspace(&project, &cube.number, &workspace, "latest")?;
+        add_to_workspace(&project, &ball.number, &workspace, "latest")?;
+        let assembly_source = workspace.join("TEL-0003_subassy.sc");
+        write_sc(
+            &assembly_source,
+            r#"{"links":{"1":{"path":"Cube-0001.sc"},"4":{"path":"Cube.sc"}},"occurrences":[{"component":1},{"component":4},{"component":4}]}"#,
+        )?;
+        let assembly = project.create_part(
+            "Subassy",
+            PartKind::Assembly,
+            "TEL-0003_subassy",
+            "",
+            &[assembly_source.clone()],
+        )?;
+        fs::remove_file(&assembly_source)?;
+        let bom = project.latest_revision(&assembly.number)?.bom;
+        assert_eq!(
+            bom.iter()
+                .map(|entry| (entry.number.as_str(), entry.qty))
+                .collect::<Vec<_>>(),
+            [("TEL-0001", 1), ("TEL-0002", 2)]
+        );
+
+        let manifest = checkout(&project, &assembly.number, &workspace, "latest")?;
+        assert_eq!(manifest.entries.len(), 3);
+        let local = link_paths(&workspace.join("TEL-0003_subassy.sc"))?;
+        assert_eq!(local["1"], "Cube-0001.sc");
+        assert_eq!(local["4"], "Cube.sc");
+
+        let revisions = checkin(&project, &workspace)?;
+        assert!(revisions.is_empty());
+        write_sc(
+            &workspace.join("Cube.sc"),
+            r#"{"metadata":{"description":"rounder"}}"#,
+        )?;
+        let revisions = checkin(&project, &workspace)?;
+        assert_eq!(
+            revisions.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["A.2", "A.2"]
+        );
+        let stored = link_paths(&project.revision_dir(&assembly.number, "A.2").join("model.sc"))?;
+        assert_eq!(stored["1"], "../../TEL-0001/A.1/model.sc");
+        assert_eq!(stored["4"], "../../TEL-0002/A.2/model.sc");
+        assert_eq!(project.latest_revision(&assembly.number)?.bom, bom);
+        assert!(status(&workspace)?.iter().all(|(_, changed)| !changed));
+        Ok(())
+    }
+
+    #[test]
+    fn checkout_repairs_parts_lists_that_name_unknown_parts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let cube_source = temp.path().join("Cube-0001.sc");
+        write_sc(&cube_source, r#"{"metadata":{}}"#)?;
+        project.create_part("Cube", PartKind::Part, "Cube-0001", "", &[cube_source])?;
+        let assembly_source = temp.path().join("subassy.sc");
+        write_sc(
+            &assembly_source,
+            r#"{"links":{"1":{"path":"Cube-0001.sc"}},"occurrences":[{"component":1}]}"#,
+        )?;
+        let assembly = project.create_part(
+            "Subassy",
+            PartKind::Assembly,
+            "TEL-0002_subassy",
+            "",
+            &[assembly_source],
+        )?;
+        // A parts list as stored by earlier versions, which guessed numbers from file names.
+        let mut revision = project.latest_revision(&assembly.number)?;
+        revision.bom[0].number = "Cube-0001".to_owned();
+        write_toml(
+            &project.revision_dir(&assembly.number, "A.1").join("rev.toml"),
+            &revision,
+        )?;
+        assert_eq!(
+            project.effective_bom(&assembly.number, &revision)?[0].number,
+            "TEL-0001"
+        );
+        let workspace = temp.path().join("workspace");
+        let manifest = checkout(&project, &assembly.number, &workspace, "latest")?;
+        assert!(manifest.entry("TEL-0001").is_some());
+        assert_eq!(checkin(&project, &workspace)?[0].id, "A.2");
+        assert_eq!(
+            project.latest_revision(&assembly.number)?.bom[0].number,
+            "TEL-0001"
+        );
         Ok(())
     }
 

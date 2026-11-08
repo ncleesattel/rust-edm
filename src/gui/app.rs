@@ -923,12 +923,15 @@ impl EdmApp {
                 }
             }
             Tab::Bom => {
-                if revision.bom.is_empty() {
+                let bom = project
+                    .effective_bom(&part.number, &revision)
+                    .unwrap_or_else(|_| revision.bom.clone());
+                if bom.is_empty() {
                     ui.label("No BOM entries");
                 }
                 let mut select = None;
                 egui::Grid::new("bom").num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
-                    for child in &revision.bom {
+                    for child in &bom {
                         let name = self
                             .parts
                             .iter()
