@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -6,7 +7,7 @@ use std::{
 use anyhow::{Context, Result};
 use eframe::egui;
 use rust_edm::core::{
-    Part, PartKind, Project, ProjectConfig, Revision, RevisionState,
+    BomEntry, Part, PartKind, Project, ProjectConfig, Revision, RevisionState,
     solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
     workspace::{
         add_to_workspace, baselines, checkin, checkout, default_view_dir, delete_part,
@@ -69,6 +70,24 @@ struct PartRow {
     part: Part,
     latest: Option<Revision>,
     lock: Option<PathBuf>,
+    /// Parts list of the latest revision.
+    bom: Vec<BomEntry>,
+}
+
+/// One entry of the product structure shown in the part list.
+#[derive(Debug, PartialEq, Eq)]
+struct TreeNode {
+    number: String,
+    /// Quantity in the parent assembly; `None` at the top level.
+    qty: Option<u32>,
+    children: Vec<TreeNode>,
+}
+
+/// What the part list rows need to draw themselves.
+struct PartListView<'a> {
+    rows: BTreeMap<&'a str, &'a PartRow>,
+    selected: Option<&'a str>,
+    workspace_parts: &'a BTreeSet<String>,
 }
 
 /// Which ribbon actions apply to the current selection.
@@ -106,6 +125,8 @@ pub struct EdmApp {
     workspace: Option<PathBuf>,
     /// Part numbers recorded in the current workspace.
     workspace_parts: BTreeSet<String>,
+    /// Show the part list in number order instead of as a product structure.
+    flat_list: bool,
     configuration: String,
     baselines: Vec<String>,
     image_path: Option<PathBuf>,
@@ -151,6 +172,7 @@ impl EdmApp {
             message: "Create a new project or open an existing project folder to begin".to_owned(),
             workspace: None,
             workspace_parts: BTreeSet::new(),
+            flat_list: false,
             configuration: "latest".to_owned(),
             baselines: Vec::new(),
             image_path: None,
@@ -226,10 +248,18 @@ impl EdmApp {
         let rows = project.list_parts().map(|parts| {
             parts
                 .into_iter()
-                .map(|part| PartRow {
-                    latest: project.latest_revision(&part.number).ok(),
-                    lock: project.lock_owner(&part.number).ok().flatten(),
-                    part,
+                .map(|part| {
+                    let latest = project.latest_revision(&part.number).ok();
+                    let bom = latest
+                        .as_ref()
+                        .and_then(|revision| project.effective_bom(&part.number, revision).ok())
+                        .unwrap_or_default();
+                    PartRow {
+                        lock: project.lock_owner(&part.number).ok().flatten(),
+                        latest,
+                        bom,
+                        part,
+                    }
                 })
                 .collect::<Vec<_>>()
         });
@@ -856,64 +886,36 @@ impl EdmApp {
     }
 
     fn part_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.heading("Parts");
+        ui.horizontal(|ui| {
+            ui.heading("Parts");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut self.flat_list, true, "List")
+                    .on_hover_text("All parts and assemblies in number order");
+                ui.selectable_value(&mut self.flat_list, false, "Structure").on_hover_text(
+                    "Assemblies with their sub-assemblies and parts, from the latest revision of each assembly",
+                );
+            });
+        });
         ui.separator();
         let mut clicked = None;
-        let workspace_parts = &self.workspace_parts;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for row in &self.parts {
-                let selected = self.selected.as_deref() == Some(&row.part.number);
-                let response = ui
-                    .horizontal(|ui| {
-                        let icon = match row.part.kind {
-                            PartKind::Part => Icon::Part,
-                            PartKind::Assembly => Icon::Assembly,
-                        };
-                        ui.add(icon.image(16.0));
-                        let revision = row
-                            .latest
-                            .as_ref()
-                            .map_or(String::new(), |revision| format!("  {}", revision.id));
-                        let response = ui.selectable_label(
-                            selected,
-                            format!("{}  {}{revision}", row.part.number, row.part.name),
-                        );
-                        if let Some(lock) = &row.lock {
-                            ui.add(Icon::Locked.image(14.0))
-                                .on_hover_text(format!("Checked out to {}", lock.display()));
-                        }
-                        response
-                    })
-                    .inner;
-                if response.clicked() || response.secondary_clicked() {
-                    clicked = Some(row.part.number.clone());
+        let view = PartListView {
+            rows: self
+                .parts
+                .iter()
+                .map(|row| (row.part.number.as_str(), row))
+                .collect(),
+            selected: self.selected.as_deref(),
+            workspace_parts: &self.workspace_parts,
+        };
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if self.flat_list {
+                for row in &self.parts {
+                    ui.horizontal(|ui| part_row(ui, row, None, &view, &mut clicked, actions));
                 }
-                if response.double_clicked() {
-                    clicked = Some(row.part.number.clone());
-                    actions.push(Action::OpenInSolidCraft);
+            } else {
+                for node in &part_tree(&self.parts) {
+                    tree_node(ui, egui::Id::new("part-tree"), node, &view, &mut clicked, actions);
                 }
-                response.context_menu(|ui| {
-                    let items = [
-                        (Icon::OpenSolidCraft, "Open in SolidCraft", Action::OpenInSolidCraft, true),
-                        (Icon::CheckOut, "Check out", Action::CheckOut, row.lock.is_none()),
-                        (Icon::AddToWorkspace, "Add to workspace", Action::AddToWorkspace, true),
-                        (Icon::AssemblyNew, "New assembly with this part", Action::NewAssembly, true),
-                        (Icon::Revise, "Revise", Action::Revise, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state != RevisionState::InWork)),
-                        (Icon::Release, "Release", Action::Release, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state == RevisionState::InWork)),
-                        (Icon::RemoveFromWorkspace, "Remove from workspace", Action::RemoveFromWorkspace, workspace_parts.contains(&row.part.number)),
-                        (Icon::Delete, "Delete…", Action::Delete, true),
-                    ];
-                    for (icon, label, action, enabled) in items {
-                        if ui
-                            .add_enabled(enabled, egui::Button::image_and_text(icon.image(16.0), label))
-                            .clicked()
-                        {
-                            clicked = Some(row.part.number.clone());
-                            actions.push(action);
-                            ui.close_menu();
-                        }
-                    }
-                });
             }
         });
         if let Some(number) = clicked {
@@ -1641,9 +1643,255 @@ fn folder_name_from(name: &str) -> String {
     folder.trim_end_matches('_').to_owned()
 }
 
+/// Assemblies before parts, then by part number.
+fn structure_order(a: &PartRow, b: &PartRow) -> Ordering {
+    (a.part.kind != PartKind::Assembly, &a.part.number)
+        .cmp(&(b.part.kind != PartKind::Assembly, &b.part.number))
+}
+
+/// The product structure, from the latest parts list of every assembly. Parts that no other part
+/// uses are at the top level, and a part used by several assemblies appears under each of them.
+fn part_tree(rows: &[PartRow]) -> Vec<TreeNode> {
+    let by_number: BTreeMap<&str, &PartRow> = rows
+        .iter()
+        .map(|row| (row.part.number.as_str(), row))
+        .collect();
+    let used: BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|row| {
+            row.bom
+                .iter()
+                .filter(|child| child.number != row.part.number)
+                .map(|child| child.number.as_str())
+        })
+        .collect();
+    let mut order: Vec<&PartRow> = rows.iter().collect();
+    order.sort_by(|a, b| structure_order(a, b));
+    let mut visited = BTreeSet::new();
+    let mut roots = Vec::new();
+    for row in order.iter().filter(|row| !used.contains(row.part.number.as_str())) {
+        roots.push(subtree(row, None, &by_number, &mut Vec::new(), &mut visited));
+    }
+    // Assemblies that only use each other in a loop have no top level; show them anyway.
+    for row in &order {
+        if !visited.contains(row.part.number.as_str()) {
+            roots.push(subtree(row, None, &by_number, &mut Vec::new(), &mut visited));
+        }
+    }
+    roots
+}
+
+fn subtree<'a>(
+    row: &'a PartRow,
+    qty: Option<u32>,
+    rows: &BTreeMap<&'a str, &'a PartRow>,
+    ancestors: &mut Vec<&'a str>,
+    visited: &mut BTreeSet<&'a str>,
+) -> TreeNode {
+    let number = row.part.number.as_str();
+    visited.insert(number);
+    let mut node = TreeNode {
+        number: number.to_owned(),
+        qty,
+        children: Vec::new(),
+    };
+    if ancestors.contains(&number) {
+        return node;
+    }
+    let mut quantities: BTreeMap<&str, u32> = BTreeMap::new();
+    for child in &row.bom {
+        if rows.contains_key(child.number.as_str()) {
+            *quantities.entry(child.number.as_str()).or_default() += child.qty;
+        }
+    }
+    let mut children: Vec<(&'a PartRow, u32)> = quantities
+        .into_iter()
+        .map(|(child, qty)| (rows[child], qty))
+        .collect();
+    children.sort_by(|a, b| structure_order(a.0, b.0));
+    ancestors.push(number);
+    node.children = children
+        .into_iter()
+        .map(|(child, qty)| subtree(child, Some(qty), rows, ancestors, visited))
+        .collect();
+    ancestors.pop();
+    node
+}
+
+/// A structure entry: collapsible when it has children, indented like one when it has none.
+fn tree_node(
+    ui: &mut egui::Ui,
+    parent: egui::Id,
+    node: &TreeNode,
+    view: &PartListView,
+    clicked: &mut Option<String>,
+    actions: &mut Vec<Action>,
+) {
+    let Some(row) = view.rows.get(node.number.as_str()) else {
+        return;
+    };
+    let id = parent.with(&node.number);
+    if node.children.is_empty() {
+        ui.horizontal(|ui| {
+            let size = egui::vec2(ui.spacing().indent, ui.spacing().icon_width);
+            ui.allocate_exact_size(size, egui::Sense::hover());
+            part_row(ui, row, node.qty, view, clicked, actions);
+        });
+    } else {
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+            .show_header(ui, |ui| part_row(ui, row, node.qty, view, clicked, actions))
+            .body(|ui| {
+                for child in &node.children {
+                    tree_node(ui, id, child, view, clicked, actions);
+                }
+            });
+    }
+}
+
+/// Icon, number, name, revision, quantity and lock of one part, with its right-click menu.
+fn part_row(
+    ui: &mut egui::Ui,
+    row: &PartRow,
+    qty: Option<u32>,
+    view: &PartListView,
+    clicked: &mut Option<String>,
+    actions: &mut Vec<Action>,
+) {
+    let icon = match row.part.kind {
+        PartKind::Part => Icon::Part,
+        PartKind::Assembly => Icon::Assembly,
+    };
+    ui.add(icon.image(16.0));
+    let revision = row
+        .latest
+        .as_ref()
+        .map_or(String::new(), |revision| format!("  {}", revision.id));
+    let quantity = qty
+        .filter(|qty| *qty > 1)
+        .map_or(String::new(), |qty| format!("  ×{qty}"));
+    let response = ui.selectable_label(
+        view.selected == Some(row.part.number.as_str()),
+        format!("{}  {}{revision}{quantity}", row.part.number, row.part.name),
+    );
+    if let Some(lock) = &row.lock {
+        ui.add(Icon::Locked.image(14.0))
+            .on_hover_text(format!("Checked out to {}", lock.display()));
+    }
+    if response.clicked() || response.secondary_clicked() {
+        *clicked = Some(row.part.number.clone());
+    }
+    if response.double_clicked() {
+        *clicked = Some(row.part.number.clone());
+        actions.push(Action::OpenInSolidCraft);
+    }
+    response.context_menu(|ui| {
+        let items = [
+            (Icon::OpenSolidCraft, "Open in SolidCraft", Action::OpenInSolidCraft, true),
+            (Icon::CheckOut, "Check out", Action::CheckOut, row.lock.is_none()),
+            (Icon::AddToWorkspace, "Add to workspace", Action::AddToWorkspace, true),
+            (Icon::AssemblyNew, "New assembly with this part", Action::NewAssembly, true),
+            (Icon::Revise, "Revise", Action::Revise, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state != RevisionState::InWork)),
+            (Icon::Release, "Release", Action::Release, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state == RevisionState::InWork)),
+            (Icon::RemoveFromWorkspace, "Remove from workspace", Action::RemoveFromWorkspace, view.workspace_parts.contains(&row.part.number)),
+            (Icon::Delete, "Delete…", Action::Delete, true),
+        ];
+        for (icon, label, action, enabled) in items {
+            if ui
+                .add_enabled(enabled, egui::Button::image_and_text(icon.image(16.0), label))
+                .clicked()
+            {
+                *clicked = Some(row.part.number.clone());
+                actions.push(action);
+                ui.close_menu();
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{configuration_label, folder_name_from};
+    use super::{PartRow, TreeNode, configuration_label, folder_name_from, part_tree};
+    use rust_edm::core::{BomEntry, Part, PartKind};
+
+    fn row(number: &str, kind: PartKind, bom: &[(&str, u32)]) -> PartRow {
+        PartRow {
+            part: Part {
+                number: number.to_owned(),
+                name: number.to_owned(),
+                kind,
+                file_stem: number.to_owned(),
+                description: String::new(),
+            },
+            latest: None,
+            lock: None,
+            bom: bom
+                .iter()
+                .map(|(number, qty)| BomEntry {
+                    number: (*number).to_owned(),
+                    qty: *qty,
+                })
+                .collect(),
+        }
+    }
+
+    /// One line per node, indented by depth, with the quantity in the parent.
+    fn outline(nodes: &[TreeNode]) -> Vec<String> {
+        fn walk(nodes: &[TreeNode], depth: usize, lines: &mut Vec<String>) {
+            for node in nodes {
+                let qty = node.qty.map_or(String::new(), |qty| format!(" x{qty}"));
+                lines.push(format!("{}{}{qty}", "  ".repeat(depth), node.number));
+                walk(&node.children, depth + 1, lines);
+            }
+        }
+        let mut lines = Vec::new();
+        walk(nodes, 0, &mut lines);
+        lines
+    }
+
+    #[test]
+    fn builds_the_product_structure_from_parts_lists() {
+        let rows = [
+            row("TEL-0001", PartKind::Part, &[]),
+            row("TEL-0002", PartKind::Part, &[]),
+            row("TEL-0003", PartKind::Part, &[]),
+            row("TEL-0004", PartKind::Assembly, &[("TEL-0002", 1), ("TEL-0001", 4)]),
+            row("TEL-0005", PartKind::Assembly, &[("TEL-0003", 2), ("TEL-0004", 1), ("TEL-0404", 1)]),
+            row("TEL-0006", PartKind::Part, &[]),
+            row("TEL-0007", PartKind::Assembly, &[("TEL-0003", 1), ("TEL-0003", 2)]),
+        ];
+        assert_eq!(
+            outline(&part_tree(&rows)),
+            [
+                "TEL-0005",
+                "  TEL-0004 x1",
+                "    TEL-0001 x4",
+                "    TEL-0002 x1",
+                "  TEL-0003 x2",
+                "TEL-0007",
+                "  TEL-0003 x3",
+                "TEL-0006",
+            ]
+        );
+    }
+
+    #[test]
+    fn assemblies_using_each_other_still_show_once_at_the_top() {
+        let rows = [
+            row("TEL-0001", PartKind::Assembly, &[("TEL-0002", 1)]),
+            row("TEL-0002", PartKind::Assembly, &[("TEL-0001", 1)]),
+            row("TEL-0003", PartKind::Assembly, &[("TEL-0003", 1)]),
+        ];
+        assert_eq!(
+            outline(&part_tree(&rows)),
+            [
+                "TEL-0003",
+                "  TEL-0003 x1",
+                "TEL-0001",
+                "  TEL-0002 x1",
+                "    TEL-0001 x1",
+            ]
+        );
+    }
 
     #[test]
     fn derives_safe_project_folder_names() {
