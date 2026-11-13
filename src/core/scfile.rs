@@ -248,6 +248,13 @@ pub fn rewrite_links_with(
                     let Some(link) = link.as_object_mut() else {
                         continue;
                     };
+                    let unchanged = link.get("path").and_then(serde_json::Value::as_str)
+                        == Some(target.path.as_str())
+                        && link.get("file_sha256").and_then(serde_json::Value::as_str)
+                            == Some(target.sha256.as_str());
+                    if unchanged {
+                        continue;
+                    }
                     link.insert("path".to_owned(), target.path.clone().into());
                     link.insert("file_sha256".to_owned(), target.sha256.clone().into());
                     rewritten += 1;
@@ -346,7 +353,38 @@ mod tests {
             },
         )]);
         assert_eq!(rewrite_links(&path, &targets)?, 1);
-        assert_eq!(read_sc(path)?.bom, doc.bom);
+        assert_eq!(read_sc(&path)?.bom, doc.bom);
+        assert_eq!(rewrite_links(&path, &targets)?, 0, "same targets: nothing to rewrite");
+        Ok(())
+    }
+
+    #[test]
+    fn rewriting_links_keeps_placement_numbers_exact() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("assembly.sc");
+        let mut archive = ZipWriter::new(File::create(&path)?);
+        archive.start_file("document.json", SimpleFileOptions::default())?;
+        archive.write_all(br#"{"links":{"1":{"path":"a.sc","file_sha256":"x"}},"occurrences":[{"component":1,"transform":[[2.7755575615628858e-17,-4.807406715958894e-17,1.0,0.0],[-69.2820323027551,-40.0,0.0,1.0]]}]}"#)?;
+        archive.finish()?;
+        let target = |sha: &str| {
+            BTreeMap::from([(
+                "TEL-0001".to_owned(),
+                LinkTarget {
+                    path: "TEL-0001_a.sc".to_owned(),
+                    sha256: sha.to_owned(),
+                },
+            )])
+        };
+        let mut parts = PartResolver::default();
+        parts.add_part("TEL-0001", "TEL-0001_a");
+        parts.add_file("a.sc", "TEL-0001");
+        assert_eq!(rewrite_part_links(&path, &parts, &target("y"))?, 1);
+        let once = fs::read(&path)?;
+        assert_eq!(rewrite_part_links(&path, &parts, &target("z"))?, 1);
+        assert_eq!(rewrite_part_links(&path, &parts, &target("y"))?, 1);
+        assert_eq!(fs::read(&path)?, once, "a round trip leaves the file byte for byte");
+        let text = String::from_utf8(ZipArchive::new(File::open(&path)?)?.by_name("document.json")?.bytes().collect::<std::io::Result<Vec<u8>>>()?)?;
+        assert!(text.contains("-4.807406715958894e-17"), "{text}");
         Ok(())
     }
 }

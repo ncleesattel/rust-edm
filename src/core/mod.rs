@@ -3,6 +3,8 @@ pub mod model;
 pub mod project;
 pub mod scfile;
 pub mod solidcraft;
+pub mod step_import;
+pub mod stepfile;
 pub mod threemf;
 pub mod workspace;
 

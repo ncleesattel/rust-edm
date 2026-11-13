@@ -430,7 +430,13 @@ fn relink_entries(
     workspace: &Path,
 ) -> Result<()> {
     let parts = link_resolver(project, manifest)?;
-    for index in (first..manifest.entries.len()).rev() {
+    // Children first: a sub-assembly used in several places must have its own links (and so
+    // its hash) settled before the assemblies that link to it record that hash.
+    let order: Vec<usize> = checkin_order(project, &parts, workspace, manifest)
+        .into_iter()
+        .filter(|index| *index >= first)
+        .collect();
+    for index in order {
         if rewrite_workspace_entry_links(&parts, manifest, index, workspace)? > 0 {
             if let Some(model) = manifest.entries[index]
                 .files

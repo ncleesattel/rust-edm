@@ -6,6 +6,7 @@ use rust_edm::core::{
     PartKind, Project, ProjectConfig,
     demo::create_telescope_demo,
     solidcraft::{detect_app, generate_previews, open_in_app, resolve_app},
+    step_import::{ImportOptions, import_step, read_structure},
     workspace::{
         add_to_workspace, checkin, checkout, default_view_dir, delete_part, new_assembly,
         open_read_only_view, read_manifest, remove_from_workspace, save_baseline, status,
@@ -123,6 +124,17 @@ enum Command {
         #[arg(long)]
         open: bool,
     },
+    /// Import a STEP assembly: its parts become parts and its assemblies assemblies of them
+    ImportStep {
+        project: PathBuf,
+        step: PathBuf,
+        /// Keep products that are identical copies (Name, Name_1, ...) as separate parts
+        #[arg(long)]
+        no_merge: bool,
+        /// Only show the structure that would be imported
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Open a part in SolidCraft: the workspace copy when checked out, otherwise a read-only view
     Open {
         project: PathBuf,
@@ -205,6 +217,40 @@ fn run() -> Result<()> {
             };
             let part = project.create_part(&name, kind, &stem, &description, &files)?;
             println!("Created {} {} at revision A.1", part.number, part.name);
+        }
+        Command::ImportStep {
+            project,
+            step,
+            no_merge,
+            dry_run,
+        } => {
+            let options = ImportOptions {
+                merge_identical: !no_merge,
+            };
+            let structure = read_structure(&step, &options)?;
+            for (level, node, qty) in structure.outline() {
+                let node = &structure.nodes[node];
+                let kind = if node.is_assembly() { "assembly" } else { "part" };
+                println!("{}{} ×{qty} ({kind})", "  ".repeat(level), node.name);
+            }
+            for warning in &structure.warnings {
+                eprintln!("warning: {warning}");
+            }
+            println!(
+                "{} part(s) and {} assembly(ies)",
+                structure.part_count(),
+                structure.assembly_count()
+            );
+            if !dry_run {
+                let project = Project::open(project)?;
+                let report = import_step(&project, &step, &options, |index, count, name| {
+                    println!("[{}/{count}] {name}", index + 1);
+                })?;
+                for part in &report.created {
+                    println!("Created {} {}", part.number, part.name);
+                }
+                println!("Top level: {}", report.top.join(", "));
+            }
         }
         Command::Add {
             project,

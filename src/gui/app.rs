@@ -2,6 +2,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::mpsc,
 };
 
 use anyhow::{Context, Result};
@@ -9,6 +10,8 @@ use eframe::egui;
 use rust_edm::core::{
     BomEntry, Part, PartKind, Project, ProjectConfig, Revision, RevisionState,
     solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
+    step_import::{ImportOptions, ImportReport, import_step, read_structure},
+    stepfile::StepStructure,
     workspace::{
         add_to_workspace, baselines, checkin, checkout, default_view_dir, delete_part,
         is_workspace, new_assembly, open_read_only_view, read_manifest, remove_from_workspace,
@@ -47,6 +50,7 @@ enum Action {
     SaveBaseline,
     NewPart,
     NewAssembly,
+    ImportStep,
     AddFiles,
     Revise,
     Release,
@@ -123,6 +127,44 @@ struct Enabled {
     bom: bool,
 }
 
+/// Messages from the thread that runs a STEP import.
+enum ImportMessage {
+    Progress(usize, usize, String),
+    Done(Result<ImportReport, String>),
+}
+
+/// The STEP import window: the structure found in the file, then the progress of the import.
+struct StepImportDialog {
+    path: PathBuf,
+    merge_identical: bool,
+    structure: Result<StepStructure, String>,
+    running: Option<mpsc::Receiver<ImportMessage>>,
+    progress: (usize, usize, String),
+    error: Option<String>,
+}
+
+impl StepImportDialog {
+    fn new(path: PathBuf) -> Self {
+        let mut dialog = Self {
+            path,
+            merge_identical: true,
+            structure: Err(String::new()),
+            running: None,
+            progress: (0, 0, String::new()),
+            error: None,
+        };
+        dialog.read();
+        dialog
+    }
+
+    fn read(&mut self) {
+        let options = ImportOptions {
+            merge_identical: self.merge_identical,
+        };
+        self.structure = read_structure(&self.path, &options).map_err(|error| format!("{error:#}"));
+    }
+}
+
 /// Confirmation for deleting a part from the project or removing it from the workspace.
 struct RemovalDialog {
     number: String,
@@ -176,6 +218,7 @@ pub struct EdmApp {
     baseline_name: Option<String>,
     open_choice: Option<String>,
     removal: Option<RemovalDialog>,
+    step_import: Option<StepImportDialog>,
     status_rows: Option<Vec<(String, bool)>>,
 }
 
@@ -222,6 +265,7 @@ impl EdmApp {
             baseline_name: None,
             open_choice: None,
             removal: None,
+            step_import: None,
             status_rows: None,
         };
         if let Some(path) = app.project_path.clone() {
@@ -588,6 +632,18 @@ impl EdmApp {
                 }
                 self.new_assembly_open = true;
             }
+            Action::ImportStep => {
+                if self.step_import.as_ref().is_some_and(|dialog| dialog.running.is_some()) {
+                    return;
+                }
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import a STEP assembly")
+                    .add_filter("STEP", &["step", "stp", "STEP", "STP"])
+                    .pick_file()
+                {
+                    self.step_import = Some(StepImportDialog::new(path));
+                }
+            }
             Action::AddFiles => {
                 let (Some(project), Some(number)) = (&self.project, number) else {
                     return;
@@ -819,6 +875,10 @@ impl EdmApp {
                     push(
                         ribbon::large_button(ui, Icon::AssemblyNew, "New assembly", on.project, "Create an assembly from project parts and open it in SolidCraft"),
                         Action::NewAssembly,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::ImportStep, "Import STEP", on.project, "Import a STEP assembly: its parts become parts and its assemblies assemblies, placed as in the file"),
+                        Action::ImportStep,
                     );
                 });
                 ribbon::group(ui, "Edit", |ui| {
@@ -1176,6 +1236,7 @@ impl EdmApp {
         self.new_project_dialog(context);
         self.new_part_dialog(context);
         self.new_assembly_dialog(context);
+        self.step_import_dialog(context);
         self.baseline_dialog(context);
         self.open_choice_dialog(context);
         self.removal_dialog(context);
@@ -1394,6 +1455,161 @@ impl EdmApp {
                 self.reload();
             }
             Err(error) => self.message = format!("Could not create part: {error:#}"),
+        }
+    }
+
+    fn step_import_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.step_import.take() else {
+            return;
+        };
+        let mut finished = None;
+        if let Some(receiver) = &dialog.running {
+            while let Ok(message) = receiver.try_recv() {
+                match message {
+                    ImportMessage::Progress(index, count, name) => dialog.progress = (index, count, name),
+                    ImportMessage::Done(result) => finished = Some(result),
+                }
+            }
+            context.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        if let Some(result) = finished {
+            dialog.running = None;
+            match result {
+                Ok(report) => {
+                    self.message = format!(
+                        "Imported {} part(s) and assemblies from {}; top level {}{}",
+                        report.created.len(),
+                        dialog.path.display(),
+                        report.top.join(", "),
+                        if report.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({} warning(s))", report.warnings.len())
+                        }
+                    );
+                    self.selected = report.top.first().cloned();
+                    self.reload();
+                    return;
+                }
+                Err(error) => {
+                    self.message = format!("STEP import failed: {error}");
+                    dialog.error = Some(error);
+                    self.reload();
+                }
+            }
+        }
+        let running = dialog.running.is_some();
+        let mut open = true;
+        let mut start = false;
+        let mut reread = false;
+        let warning = egui::Color32::from_rgb(198, 40, 40);
+        egui::Window::new("Import STEP assembly")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(context, |ui| {
+                ui.label(egui::RichText::new(dialog.path.display().to_string()).strong());
+                ui.add_enabled_ui(!running, |ui| {
+                    if ui
+                        .checkbox(&mut dialog.merge_identical, "Merge identical copies (e.g. Wippe_Assy, Wippe_Assy_1, Wippe_Assy_2)")
+                        .on_hover_text("Products that only differ by a _1, _2 suffix and have the same geometry or the same components in the same places become one part with a quantity")
+                        .changed()
+                    {
+                        reread = true;
+                    }
+                });
+                ui.separator();
+                match &dialog.structure {
+                    Err(error) => {
+                        ui.label(egui::RichText::new(format!("Cannot read this file: {error}")).color(warning));
+                    }
+                    Ok(structure) => {
+                        let next = self
+                            .project
+                            .as_ref()
+                            .and_then(|project| project.next_part_number().ok())
+                            .unwrap_or_default();
+                        ui.label(format!(
+                            "{} part(s) and {} assembly(ies) will be created as revision A.1, numbered from {next}",
+                            structure.part_count(),
+                            structure.assembly_count()
+                        ));
+                        egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                            for (level, node, qty) in structure.outline() {
+                                let node = &structure.nodes[node];
+                                ui.horizontal(|ui| {
+                                    ui.add_space(18.0 * level as f32);
+                                    let icon = if node.is_assembly() { Icon::Assembly } else { Icon::Part };
+                                    ui.add(icon.image(16.0));
+                                    ui.label(&node.name);
+                                    if qty > 1 {
+                                        ui.label(egui::RichText::new(format!("×{qty}")).weak());
+                                    }
+                                });
+                            }
+                        });
+                        if !structure.warnings.is_empty() {
+                            ui.collapsing(format!("{} warning(s)", structure.warnings.len()), |ui| {
+                                for line in &structure.warnings {
+                                    ui.label(line);
+                                }
+                            });
+                        }
+                    }
+                }
+                if let Some(error) = &dialog.error {
+                    ui.label(egui::RichText::new(error).color(warning));
+                }
+                ui.separator();
+                if running {
+                    let (index, count, name) = &dialog.progress;
+                    let fraction = if *count == 0 { 0.0 } else { *index as f32 / *count as f32 };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .show_percentage()
+                            .text(format!("{} of {count}: {name}", index + 1)),
+                    );
+                    ui.label("SolidCraft imports each part and builds each assembly; this can take a few minutes.");
+                } else {
+                    let ready = dialog.structure.is_ok() && self.project.is_some();
+                    if ui
+                        .add_enabled(ready, egui::Button::image_and_text(Icon::ImportStep.image(18.0), "Import"))
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                }
+            });
+        if reread {
+            dialog.read();
+        }
+        if start {
+            if let Some(project) = self.project.clone() {
+                let (sender, receiver) = mpsc::channel();
+                let path = dialog.path.clone();
+                let options = ImportOptions {
+                    merge_identical: dialog.merge_identical,
+                };
+                let repaint = context.clone();
+                std::thread::spawn(move || {
+                    let progress_sender = sender.clone();
+                    let progress_repaint = repaint.clone();
+                    let result = import_step(&project, &path, &options, |index, count, name| {
+                        let _ = progress_sender.send(ImportMessage::Progress(index, count, name.to_owned()));
+                        progress_repaint.request_repaint();
+                    })
+                    .map_err(|error| format!("{error:#}"));
+                    let _ = sender.send(ImportMessage::Done(result));
+                    repaint.request_repaint();
+                });
+                dialog.error = None;
+                dialog.running = Some(receiver);
+                self.message = format!("Importing {}…", dialog.path.display());
+            }
+        }
+        // A running import keeps its window, so its result is not lost.
+        if open || dialog.running.is_some() {
+            self.step_import = Some(dialog);
         }
     }
 

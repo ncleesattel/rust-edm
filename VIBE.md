@@ -34,6 +34,8 @@ src/core/workspace.rs               # Workspace: checkout, checkin, new_assembly
 src/core/scfile.rs                  # Read/write SolidCraft .sc files (zip with document.json)
 src/core/solidcraft.rs              # Call solidcraft-cli, detect SolidCraft desktop app, open files
 src/core/threemf.rs                 # Parse 3MF files (zip with XML) into Mesh (vertices + triangles)
+src/core/stepfile.rs                # Minimal STEP (ISO 10303-21) reader: product tree, placements, per-part extraction
+src/core/step_import.rs             # Import a STEP assembly into the project via solidcraft-cli
 src/core/demo.rs                    # Create telescope demo parts via solidcraft-cli scripts
 
 src/gui/mod.rs                      # Re-exports app, ribbon, viewer
@@ -41,7 +43,7 @@ src/gui/app.rs                      # Main GUI: EdmApp (eframe::App), ribbon, pa
 src/gui/viewer.rs                   # 3D viewer: CPU-projected shaded mesh from 3MF
 src/gui/ribbon.rs                   # Icon enum, large/small ribbon buttons, groups
 
-assets/icons/*.svg                  # 25 Tabler Icons (MIT), recoloured, built into binary
+assets/icons/*.svg                  # Tabler Icons (MIT), recoloured, built into binary
 ```
 
 **Dependencies** (from `Cargo.toml`):
@@ -189,6 +191,15 @@ All types are `serde`-serializable and stored as TOML.
 5. Checks out the assembly into the workspace.
 6. Returns the part and its workspace file path.
 
+### 5.5a Import STEP Assembly (`step_import.rs`, `stepfile.rs`)
+
+1. `StepFile::read` parses the whole file (bytes mapped 1:1 to chars, comments stripped, line breaks inside strings dropped). `structure(merge)` builds `StepStructure`: nodes ordered children-first, from `PRODUCT_DEFINITION` + `NEXT_ASSEMBLY_USAGE_OCCURRENCE`; placements from `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` → `ITEM_DEFINED_TRANSFORMATION` (child→parent = A(item2)·A(item1)⁻¹, swapped if rep_2 is the child's rep), scaled to mm. Names: PRODUCT id, decoded (`\X\FC` → ü).
+2. Merging (default on): leaf key = base name (trailing `_<digits>` stripped) + hash of its geometry graph with ids renumbered and strings blanked; assembly key = base name + sorted (child node, rounded transform). Needed because Fusion writes each copy of a component as its own product (`Wippe_Assy`, `Wippe_Assy_1`, …).
+3. Products with no geometry and no children are skipped (warning); an assembly with solids of its own gets an extra child part `<name> bodies`. Mirrored placements are refused (warning, placed at origin).
+4. Import (in a temp folder, flat names `<number>_<slug>.sc`): each leaf → `extract_part` (forward closure from its PD plus back-anchors PDS/SDR/SRR/STYLED_ITEM/APD and a cut-down MDGPR) → `file.insert_step` script → `.sc` → `create_part`. Each assembly → `component.insert_design` per occurrence (`reuse:true` after the first) + `occurrence.move {occurrence:"<stem>:<k>", to_matrix(row-major 3x4), move_grounded:true}` → `create_part(Assembly)` → links rewritten to `../../<child>/A.1/model.sc`.
+5. On any error the parts already created are deleted again (moved to `deleted/`). GUI runs it on a thread (`StepImportDialog`, mpsc progress messages).
+6. Verified on `examples/Spiegelhalter_Spiegel_Assy.step` (Fusion AP214): 21 parts + 9 assemblies, all 167 bodies at the same bounding boxes as SolidCraft's own import of the whole file, ~2.5 min.
+
 ### 5.6 Delete
 
 `workspace::delete_part(project, number, workspace, discard_changes)`
@@ -249,6 +260,10 @@ A `.sc` file is a ZIP archive containing `document.json`:
 - Checking in: links in the stored copy point to revision folders.
 - Registering new files: links to renamed files are updated.
 
+Links already equal to the target are left alone, and the file is only rewritten if something changed. `serde_json` has the `float_roundtrip` feature on: without it, re-serialising `document.json` changed the last digit of placement matrices, so every rewrite changed the file hash and clean check-ins created new revisions.
+
+Check-out relinks new entries children-first (`checkin_order`), so a sub-assembly used in several places has its final hash before the parents record it.
+
 ### 6.3 `solidcraft-cli` Commands
 
 - `solidcraft-cli run --in <model.sc> --out <model.3mf>` — export 3MF
@@ -300,7 +315,7 @@ CPU-projected, shaded triangles drawn with egui's painter:
 
 Four tabs, each with labelled groups of large icon buttons:
 - **Project**: New, Open, Refresh, Save baseline
-- **Part**: New part, New assembly, Add files, Revise, Release, Delete
+- **Part**: New part, New assembly, Import STEP, Add files, Revise, Release, Delete
 - **Workspace**: Check out, Add to workspace, Check in, Remove from workspace, Status, Open folder
 - **View**: ISO image, Interactive 3D, Reset view, Export BOM (CSV)
 
@@ -355,6 +370,7 @@ All commands take the project path as the first argument (except `status` which 
 | `remove-from-workspace <project> <number> <workspace> --discard` | Remove from workspace |
 | `delete <project> <number> --workspace --discard` | Delete a part |
 | `new-assembly <project> <name> <workspace> --part N:qty` | Create assembly from parts |
+| `import-step <project> <file.step> [--no-merge] [--dry-run]` | Import a STEP assembly (structure printed first) |
 | `open <project> <number> --config --print` | Open in SolidCraft |
 | `checkin <project> <workspace>` | Check in all changes |
 | `status <workspace>` | Show file states |
@@ -388,6 +404,7 @@ All commands take the project path as the first argument (except `status` which 
 - **Standard parts**: No separate library for bolts, nuts, etc. They are versioned like any other part.
 - **Git integration**: Optional and not implemented. The project folder could be a git repo with git-lfs, but the tool doesn't manage it.
 - **Delete from assembly**: To remove a part from an assembly, delete it inside the assembly in SolidCraft and check in. The part itself cannot be deleted from the project while any assembly revision lists it.
+- **STEP import**: Only NAUO/CDSR assemblies (AP203/214/242 style); `MAPPED_ITEM`-only assemblies and mirrored placements are not handled. Each part is re-imported by SolidCraft, which may leave faces out (the example's M4 nut becomes an open body). Imported parts get one `.sc` with the STEP blob inside; the original STEP is not stored separately.
 - **SolidCraft version**: The `.sc` format is inferred from the user's installed version (v0.29–v0.40). If SolidCraft changes its format, `scfile.rs` may need updates.
 
 ---
