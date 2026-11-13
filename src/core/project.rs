@@ -177,7 +177,7 @@ impl Project {
     pub fn revision(&self, number: &str, revision: &str) -> Result<Revision> {
         self.check_number(number)?;
         ensure!(safe_name(revision), "invalid revision id");
-        read_toml(&self.revision_dir(number, revision).join("rev.toml"))
+        read_revision(number, &self.revision_dir(number, revision).join("rev.toml"))
     }
 
     pub fn revisions(&self, number: &str) -> Result<Vec<Revision>> {
@@ -186,7 +186,7 @@ impl Project {
         for entry in fs::read_dir(self.part_dir(number))? {
             let entry = entry?;
             if entry.file_type()?.is_dir() && entry.path().join("rev.toml").exists() {
-                revisions.push(read_toml(&entry.path().join("rev.toml"))?);
+                revisions.push(read_revision(number, &entry.path().join("rev.toml"))?);
             }
         }
         revisions.sort_by(|a, b| compare_revisions(&a.id, &b.id));
@@ -790,6 +790,14 @@ fn compare_revisions(a: &str, b: &str) -> std::cmp::Ordering {
 pub(crate) fn write_toml<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
     fs::write(path, toml::to_string_pretty(value)?)?;
     Ok(())
+}
+
+/// Reads a `rev.toml`. Parts lists saved by older versions could name the part itself (e.g. a
+/// STEP import guessed from the imported file's name); a part is never a component of itself.
+fn read_revision(number: &str, path: &Path) -> Result<Revision> {
+    let mut revision: Revision = read_toml(path)?;
+    revision.bom.retain(|child| child.number != number);
+    Ok(revision)
 }
 
 pub(crate) fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {

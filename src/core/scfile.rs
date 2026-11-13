@@ -169,15 +169,21 @@ fn read_sc_with(
     }
     drop(count_file);
     if quantities.is_empty() {
+        // Inserted designs written as import features; imported geometry (STEP, STL, ...) is
+        // part of the design itself, not a component.
         for feature in &document.features {
             if feature.kind.as_deref() == Some("import") {
-                if let Some(path) = &feature.file {
+                if let Some(path) = feature.file.as_deref().filter(|path| is_design_file(path)) {
                     if let Some(number) = resolve(path) {
                         *quantities.entry(number).or_default() += 1;
                     }
                 }
             }
         }
+    }
+    // A design is never a component of itself.
+    if let Some(own) = &document.metadata.part_number {
+        quantities.remove(own);
     }
     Ok(ScDocument {
         part_number: document.metadata.part_number,
@@ -189,6 +195,12 @@ fn read_sc_with(
             .collect(),
         links,
     })
+}
+
+fn is_design_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sc"))
 }
 
 /// Rewrites links whose path contains a part number found in `targets`.
@@ -355,6 +367,42 @@ mod tests {
         assert_eq!(rewrite_links(&path, &targets)?, 1);
         assert_eq!(read_sc(&path)?.bom, doc.bom);
         assert_eq!(rewrite_links(&path, &targets)?, 0, "same targets: nothing to rewrite");
+        Ok(())
+    }
+
+    #[test]
+    fn imported_geometry_and_the_design_itself_are_not_components() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let write = |name: &str, json: &[u8]| -> Result<std::path::PathBuf> {
+            let path = temp.path().join(name);
+            let mut archive = ZipWriter::new(File::create(&path)?);
+            archive.start_file("document.json", SimpleFileOptions::default())?;
+            archive.write_all(json)?;
+            archive.finish()?;
+            Ok(path)
+        };
+        let mut parts = PartResolver::default();
+        parts.add_part("MIR-0005", "MIR-0005_wippe_haut");
+        parts.add_part("MIR-0006", "MIR-0006_wippe_fullung");
+        // A part made by the STEP importer: its geometry comes from a STEP file named after it.
+        let part = write(
+            "MIR-0005_wippe_haut.sc",
+            br#"{"metadata":{"part_number":"MIR-0005","revision":"A.1"},"occurrences":[{"component":1,"name":"Wippe_Haut:1"}],"features":[{"type":"import","file":"MIR-0005_wippe_haut.step","component":1}]}"#,
+        )?;
+        assert!(read_sc_resolved(&part, &parts)?.bom.is_empty());
+        assert!(read_sc(&part)?.bom.is_empty());
+        // An inserted design written as an import feature still counts, but never the design itself.
+        let assembly = write(
+            "MIR-0005_self.sc",
+            br#"{"metadata":{"part_number":"MIR-0005"},"features":[{"type":"import","file":"MIR-0006_wippe_fullung.sc"},{"type":"import","file":"MIR-0005_wippe_haut.sc"}]}"#,
+        )?;
+        assert_eq!(
+            read_sc_resolved(&assembly, &parts)?.bom,
+            vec![super::super::model::BomEntry {
+                number: "MIR-0006".to_owned(),
+                qty: 1
+            }]
+        );
         Ok(())
     }
 

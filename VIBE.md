@@ -251,7 +251,8 @@ A `.sc` file is a ZIP archive containing `document.json`:
   3. Path component: any folder or file name that matches a known part number
   4. Fallback: guess from file name pattern `PREFIX-DIGITS` (only if that number exists)
 
-- BOM is derived from `occurrences` (counting how many times each component appears). If no occurrences, falls back to `features` of type `import`.
+- BOM is derived from `occurrences` (counting how many times each component appears). If no occurrences, falls back to `features` of type `import`, but only those importing another `.sc` design: a part made by the STEP importer has an `import` feature for its own geometry (`MIR-0005_wippe_haut.step`) that must not count as a component.
+- A design is never a component of itself: `read_sc_with` drops the document's own `part_number`, and `Project::revision()/revisions()` (`read_revision`) drop the part's own number from the stored `rev.toml` BOM, which repairs lists saved by older versions (they showed every imported part nested under itself in the tree and BOM).
 
 ### 6.2 Rewriting Links
 
