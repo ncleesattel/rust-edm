@@ -302,7 +302,7 @@ Four tabs, each with labelled groups of large icon buttons:
 - **Project**: New, Open, Refresh, Save baseline
 - **Part**: New part, New assembly, Add files, Revise, Release, Delete
 - **Workspace**: Check out, Add to workspace, Check in, Remove from workspace, Status, Open folder
-- **View**: ISO image, Interactive 3D, Reset view
+- **View**: ISO image, Interactive 3D, Reset view, Export BOM (CSV)
 
 Buttons are enabled/disabled based on context (`Enabled` struct). Configuration selector (Latest, Latest released, Baseline) is on the Workspace tab.
 
@@ -319,7 +319,7 @@ Each row has an icon (part/assembly), number, name, revision, quantity, and lock
 - **Info**: Part number, name, kind, description, revision, state, comment, created date.
 - **Files**: List of files in the latest revision with SHA-256 hashes. Open button for drawings/reports.
 - **History**: All revisions with state, comment, files, and BOM.
-- **BOM**: Parts list of the latest revision with quantities.
+- **BOM**: Indented multi-level parts list (`bom_lines()` in `app.rs`): sub-assemblies are expanded recursively from the latest revision of each assembly, with level, quantity in the parent and total quantity. Cycles are listed but not expanded; unknown numbers are shown as "(not in project)". **Export CSV…** (also on the View ribbon) writes `bom_csv()`: `Level,Structure,Number,Name,Type,Revision,State,Qty,Total qty`, top assembly at level 0, `Structure` indented with `..` per level.
 - **Viewer**: Either ISO PNG preview or interactive 3D viewer (3MF).
 
 ### 8.5 Dialogs

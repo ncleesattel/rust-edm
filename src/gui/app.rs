@@ -63,6 +63,7 @@ enum Action {
     ShowIso,
     Show3d,
     ResetView,
+    ExportBomCsv,
 }
 
 #[derive(Clone)]
@@ -83,6 +84,23 @@ struct TreeNode {
     children: Vec<TreeNode>,
 }
 
+/// One row of the indented (multi-level) parts list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BomLine {
+    /// 0 for the assembly itself, 1 for its direct children, and so on.
+    level: usize,
+    number: String,
+    name: String,
+    /// "Part", "Assembly", or empty when the part is not in the project.
+    kind: &'static str,
+    revision: String,
+    state: String,
+    /// Quantity in the parent assembly.
+    qty: u32,
+    /// Quantity in the whole top assembly: the quantities on the way down multiplied.
+    total: u32,
+}
+
 /// What the part list rows need to draw themselves.
 struct PartListView<'a> {
     rows: BTreeMap<&'a str, &'a PartRow>,
@@ -101,6 +119,8 @@ struct Enabled {
     checked_out_here: bool,
     locked: bool,
     in_workspace: bool,
+    /// The selected part has a parts list.
+    bom: bool,
 }
 
 /// Confirmation for deleting a part from the project or removing it from the workspace.
@@ -382,6 +402,33 @@ impl EdmApp {
         }
     }
 
+    /// Asks for a file name and saves the indented parts list of the selected part as CSV.
+    fn export_bom_csv(&mut self) {
+        let Some(top) = self.selected_row() else {
+            return;
+        };
+        let lines = bom_lines(top, &self.parts);
+        let number = top.part.number.clone();
+        let revision = top.latest.as_ref().map_or(String::new(), |r| format!("_{}", r.id));
+        let file_name = format!("{}{revision}_bom.csv", top.part.file_stem);
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(format!("Export the BOM of {number} as CSV"))
+            .set_file_name(&file_name)
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        self.message = match std::fs::write(&path, bom_csv(&lines)) {
+            Ok(()) => format!(
+                "Exported the BOM of {number} ({} line(s)) to {}",
+                lines.len().saturating_sub(1),
+                path.display()
+            ),
+            Err(error) => format!("Could not write {}: {error}", path.display()),
+        };
+    }
+
     fn selected_row(&self) -> Option<&PartRow> {
         let number = self.selected.as_deref()?;
         self.parts.iter().find(|row| row.part.number == number)
@@ -399,6 +446,7 @@ impl EdmApp {
             enabled.checked_out_here = row.lock.is_some() && row.lock == self.workspace;
             enabled.in_workspace =
                 self.workspace.is_some() && self.workspace_parts.contains(&row.part.number);
+            enabled.bom = !row.bom.is_empty();
             if let Some(latest) = &row.latest {
                 enabled.in_work = latest.state == RevisionState::InWork && row.lock.is_none();
                 enabled.revisable = latest.state != RevisionState::InWork && row.lock.is_none();
@@ -668,6 +716,7 @@ impl EdmApp {
                 self.tab = Tab::Viewer;
                 self.show_3d = true;
             }
+            Action::ExportBomCsv => self.export_bom_csv(),
             Action::ResetView => {
                 self.viewer_angle = 0.7;
                 self.viewer_zoom = 1.0;
@@ -881,6 +930,12 @@ impl EdmApp {
                         Action::ResetView,
                     );
                 });
+                ribbon::group(ui, "Parts list", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::ExportCsv, "Export BOM", on.bom, "Save the indented multi-level BOM of the selected assembly as a CSV file"),
+                        Action::ExportBomCsv,
+                    );
+                });
             }
         });
     }
@@ -1040,28 +1095,57 @@ impl EdmApp {
                 }
             }
             Tab::Bom => {
-                let bom = project
-                    .effective_bom(&part.number, &revision)
-                    .unwrap_or_else(|_| revision.bom.clone());
-                if bom.is_empty() {
-                    ui.label("No BOM entries");
-                }
+                let lines = self
+                    .selected_row()
+                    .map(|top| bom_lines(top, &self.parts))
+                    .unwrap_or_default();
                 let mut select = None;
-                egui::Grid::new("bom").num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
-                    for child in &bom {
-                        let name = self
-                            .parts
-                            .iter()
-                            .find(|row| row.part.number == child.number)
-                            .map_or(String::new(), |row| row.part.name.clone());
-                        if ui.link(&child.number).on_hover_text("Select this part").clicked() {
-                            select = Some(child.number.clone());
+                if lines.len() <= 1 {
+                    ui.label("No BOM entries");
+                } else {
+                    ui.horizontal(|ui| {
+                        let depth = lines.iter().map(|line| line.level).max().unwrap_or(0);
+                        ui.label(format!("{} line(s), {depth} level(s)", lines.len() - 1));
+                        if ui
+                            .add(egui::Button::image_and_text(Icon::ExportCsv.image(16.0), "Export CSV…"))
+                            .on_hover_text("Save this indented BOM as a CSV file")
+                            .clicked()
+                        {
+                            actions.push(Action::ExportBomCsv);
                         }
-                        ui.label(name);
-                        ui.label(format!("× {}", child.qty));
-                        ui.end_row();
-                    }
-                });
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                        egui::Grid::new("bom").num_columns(6).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                            for title in ["Level", "Number", "Name", "Revision", "Qty", "Total"] {
+                                ui.label(egui::RichText::new(title).strong());
+                            }
+                            ui.end_row();
+                            for line in lines.iter().skip(1) {
+                                ui.label(line.level.to_string());
+                                ui.horizontal(|ui| {
+                                    ui.add_space(18.0 * (line.level - 1) as f32);
+                                    let icon = if line.kind == "Assembly" { Icon::Assembly } else { Icon::Part };
+                                    ui.add(icon.image(16.0));
+                                    if line.kind.is_empty() {
+                                        ui.label(&line.number);
+                                    } else if ui.link(&line.number).on_hover_text("Select this part").clicked() {
+                                        select = Some(line.number.clone());
+                                    }
+                                });
+                                ui.label(&line.name);
+                                ui.label(if line.state.is_empty() {
+                                    line.revision.clone()
+                                } else {
+                                    format!("{} ({})", line.revision, line.state)
+                                });
+                                ui.label(format!("× {}", line.qty));
+                                ui.label(line.total.to_string());
+                                ui.end_row();
+                            }
+                        });
+                    });
+                }
                 if let Some(number) = select {
                     self.selected = Some(number);
                     self.image_path = None;
@@ -1718,6 +1802,111 @@ fn subtree<'a>(
     node
 }
 
+fn kind_label(kind: &PartKind) -> &'static str {
+    match kind {
+        PartKind::Part => "Part",
+        PartKind::Assembly => "Assembly",
+    }
+}
+
+fn bom_line(number: &str, row: Option<&PartRow>, level: usize, qty: u32, total: u32) -> BomLine {
+    BomLine {
+        level,
+        number: number.to_owned(),
+        name: row.map_or("(not in project)".to_owned(), |row| row.part.name.clone()),
+        kind: row.map_or("", |row| kind_label(&row.part.kind)),
+        revision: row
+            .and_then(|row| row.latest.as_ref())
+            .map_or(String::new(), |revision| revision.id.clone()),
+        state: row
+            .and_then(|row| row.latest.as_ref())
+            .map_or(String::new(), |revision| format!("{:?}", revision.state)),
+        qty,
+        total,
+    }
+}
+
+/// The indented parts list of `top` (first line, level 0): each sub-assembly is followed by its
+/// own parts one level deeper. Like the structure view it follows the latest revision of every
+/// assembly. Repeated entries are added up, and an assembly that contains itself is listed but
+/// not opened again.
+fn bom_lines(top: &PartRow, rows: &[PartRow]) -> Vec<BomLine> {
+    let by_number: BTreeMap<&str, &PartRow> = rows
+        .iter()
+        .map(|row| (row.part.number.as_str(), row))
+        .collect();
+    let mut lines = vec![bom_line(&top.part.number, Some(top), 0, 1, 1)];
+    let mut ancestors = vec![top.part.number.as_str()];
+    expand_bom(top, 1, 1, &by_number, &mut ancestors, &mut lines);
+    lines
+}
+
+fn expand_bom<'a>(
+    row: &'a PartRow,
+    level: usize,
+    parent_total: u32,
+    rows: &BTreeMap<&'a str, &'a PartRow>,
+    ancestors: &mut Vec<&'a str>,
+    lines: &mut Vec<BomLine>,
+) {
+    let mut quantities: BTreeMap<&'a str, u32> = BTreeMap::new();
+    for child in &row.bom {
+        let qty = quantities.entry(child.number.as_str()).or_default();
+        *qty = qty.saturating_add(child.qty);
+    }
+    let mut children: Vec<(&'a str, Option<&'a PartRow>, u32)> = quantities
+        .into_iter()
+        .map(|(number, qty)| (number, rows.get(number).copied(), qty))
+        .collect();
+    children.sort_by_key(|(number, child, _)| {
+        (
+            child.is_none(),
+            child.is_none_or(|child| child.part.kind != PartKind::Assembly),
+            *number,
+        )
+    });
+    for (number, child, qty) in children {
+        let total = parent_total.saturating_mul(qty);
+        lines.push(bom_line(number, child, level, qty, total));
+        if let Some(child) = child.filter(|_| !ancestors.contains(&number)) {
+            ancestors.push(number);
+            expand_bom(child, level + 1, total, rows, ancestors, lines);
+            ancestors.pop();
+        }
+    }
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) || value.starts_with(' ') || value.ends_with(' ') {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+/// The indented parts list as CSV: one header line, then the assembly itself at level 0.
+fn bom_csv(lines: &[BomLine]) -> String {
+    let mut csv = String::from("Level,Structure,Number,Name,Type,Revision,State,Qty,Total qty\n");
+    for line in lines {
+        let structure = format!("{}{}", "..".repeat(line.level), line.number);
+        let fields = [
+            line.level.to_string(),
+            structure,
+            line.number.clone(),
+            line.name.clone(),
+            line.kind.to_owned(),
+            line.revision.clone(),
+            line.state.clone(),
+            line.qty.to_string(),
+            line.total.to_string(),
+        ];
+        let fields: Vec<String> = fields.iter().map(|field| csv_field(field)).collect();
+        csv.push_str(&fields.join(","));
+        csv.push('\n');
+    }
+    csv
+}
+
 /// A structure entry: collapsible when it has children, indented like one when it has none.
 fn tree_node(
     ui: &mut egui::Ui,
@@ -1810,7 +1999,9 @@ fn part_row(
 
 #[cfg(test)]
 mod tests {
-    use super::{PartRow, TreeNode, configuration_label, folder_name_from, part_tree};
+    use super::{
+        PartRow, TreeNode, bom_csv, bom_lines, configuration_label, folder_name_from, part_tree,
+    };
     use rust_edm::core::{BomEntry, Part, PartKind};
 
     fn row(number: &str, kind: PartKind, bom: &[(&str, u32)]) -> PartRow {
@@ -1890,6 +2081,69 @@ mod tests {
                 "  TEL-0002 x1",
                 "    TEL-0001 x1",
             ]
+        );
+    }
+
+    /// One line per BOM line: indented number, quantity in the parent and total.
+    fn bom_outline(top: &PartRow, rows: &[PartRow]) -> Vec<String> {
+        bom_lines(top, rows)
+            .iter()
+            .map(|line| format!("{}{} x{} ={}", "  ".repeat(line.level), line.number, line.qty, line.total))
+            .collect()
+    }
+
+    #[test]
+    fn lists_parts_inside_sub_assemblies_indented() {
+        let rows = [
+            row("TEL-0001", PartKind::Part, &[]),
+            row("TEL-0002", PartKind::Part, &[]),
+            row("TEL-0003", PartKind::Part, &[]),
+            row("TEL-0004", PartKind::Assembly, &[("TEL-0002", 1), ("TEL-0001", 4)]),
+            row("TEL-0005", PartKind::Assembly, &[("TEL-0004", 1), ("TEL-0001", 2)]),
+            row("TEL-0006", PartKind::Assembly, &[("TEL-0003", 1), ("TEL-0005", 2), ("TEL-0003", 1), ("TEL-0404", 1)]),
+        ];
+        assert_eq!(
+            bom_outline(&rows[5], &rows),
+            [
+                "TEL-0006 x1 =1",
+                "  TEL-0005 x2 =2",
+                "    TEL-0004 x1 =2",
+                "      TEL-0001 x4 =8",
+                "      TEL-0002 x1 =2",
+                "    TEL-0001 x2 =4",
+                "  TEL-0003 x2 =2",
+                "  TEL-0404 x1 =1",
+            ]
+        );
+        assert_eq!(bom_outline(&rows[0], &rows), ["TEL-0001 x1 =1"]);
+    }
+
+    #[test]
+    fn bom_of_assemblies_containing_themselves_ends() {
+        let rows = [
+            row("TEL-0001", PartKind::Assembly, &[("TEL-0002", 1)]),
+            row("TEL-0002", PartKind::Assembly, &[("TEL-0001", 3)]),
+        ];
+        assert_eq!(
+            bom_outline(&rows[0], &rows),
+            ["TEL-0001 x1 =1", "  TEL-0002 x1 =1", "    TEL-0001 x3 =3"]
+        );
+    }
+
+    #[test]
+    fn exports_the_bom_as_csv() {
+        let mut rows = vec![
+            row("TEL-0001", PartKind::Part, &[]),
+            row("TEL-0002", PartKind::Assembly, &[("TEL-0001", 2)]),
+            row("TEL-0003", PartKind::Assembly, &[("TEL-0002", 3)]),
+        ];
+        rows[0].part.name = "Bolt M4, \"long\"".to_owned();
+        assert_eq!(
+            bom_csv(&bom_lines(&rows[2], &rows)),
+            "Level,Structure,Number,Name,Type,Revision,State,Qty,Total qty\n\
+             0,TEL-0003,TEL-0003,TEL-0003,Assembly,,,1,1\n\
+             1,..TEL-0002,TEL-0002,TEL-0002,Assembly,,,3,3\n\
+             2,....TEL-0001,TEL-0001,\"Bolt M4, \"\"long\"\"\",Part,,,2,6\n"
         );
     }
 
