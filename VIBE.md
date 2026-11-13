@@ -40,7 +40,7 @@ src/core/demo.rs                    # Create telescope demo parts via solidcraft
 
 src/gui/mod.rs                      # Re-exports app, ribbon, viewer
 src/gui/app.rs                      # Main GUI: EdmApp (eframe::App), ribbon, part list, detail tabs, dialogs
-src/gui/viewer.rs                   # 3D viewer: CPU-projected shaded mesh from 3MF
+src/gui/viewer.rs                   # 3D viewer: CPU z-buffer renderer of 3MF meshes into a texture
 src/gui/ribbon.rs                   # Icon enum, large/small ribbon buttons, groups
 
 assets/icons/*.svg                  # Tabler Icons (MIT), recoloured, built into binary
@@ -290,14 +290,15 @@ If `solidcraft-cli` is missing or fails, previews are skipped with a warning. Th
 
 ### 7.2 Rendering
 
-CPU-projected, shaded triangles drawn with egui's painter:
-1. Rotate vertices around Y axis (user-controlled angle) and fixed X angle (isometric tilt).
-2. Compute bounding box, scale to fit the view rectangle.
-3. Sort triangles by average Z (depth).
-4. For each triangle, compute face normal, dot with light direction, shade a steel-blue color.
-5. Draw with `painter.add(egui::Shape::convex_polygon(...))`.
+`render_image()` is a small CPU rasterizer with a depth buffer that returns an `egui::ColorImage`, shown as one texture:
+1. Orthographic view: azimuth around the model's Z axis (drag x), elevation/tilt (drag y, clamped ±89°), zoom (scroll). Double-click or the ribbon's Reset view restores `DEFAULT_ANGLE/TILT/ZOOM`.
+2. Scale from the bounding sphere (not the projected box), so the size stays steady while rotating.
+3. Each triangle is filled per pixel with barycentric depth; flat two-sided shading (`face_light`, `shade_colour`).
+4. Post-pass: dark outline where a pixel borders background or a clearly nearer surface.
 
-**Caching**: The mesh is cached in `egui::Context::data` by file path and modification time. Reloads only when the file changes.
+**Do not** go back to `egui::Shape::convex_polygon` per triangle: egui's tessellator computes feathering/stroke miters as `normal / length_sq`, which explodes on thin sliver triangles (screw threads, small holes) and drew long spikes across the view. Painter's-algorithm sorting also let hidden faces show through.
+
+**Caching**: The mesh is cached in `egui::Context::data` by file path and modification time. The rendered texture is cached by (file, view angles, zoom, pixel size) and only re-rendered when one changes; while dragging it renders at half resolution.
 
 **Known limitation**: No GPU acceleration. Works for models up to ~120k triangles. No assembly-level positioning — only single-part 3MF.
 
@@ -398,7 +399,7 @@ All commands take the project path as the first argument (except `status` which 
 
 ## 11. Known Limitations and Future Work
 
-- **3D viewer**: CPU-only, no GPU. No assembly-level positioning — only single-part 3MF. Triangle cap at 120,000.
+- **3D viewer**: CPU-only, no GPU (about 0.2 s per full frame for 120k triangles in a debug build). Triangle cap at 120,000, so very large assembly 3MF files are shown incomplete; loading happens on the UI thread.
 - **Read-only views**: Cached in `~/.cache/rust-edm/views/` and never cleaned up automatically.
 - **Structure view**: Follows the latest revision of each assembly, not the configuration (released/baseline) selected on the Workspace tab.
 - **Multi-user**: Not supported. Single lock file per part.

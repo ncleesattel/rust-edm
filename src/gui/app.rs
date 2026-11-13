@@ -194,6 +194,7 @@ pub struct EdmApp {
     image_path: Option<PathBuf>,
     image: Option<egui::TextureHandle>,
     viewer_angle: f32,
+    viewer_tilt: f32,
     viewer_zoom: f32,
     show_3d: bool,
     new_part_open: bool,
@@ -240,8 +241,9 @@ impl EdmApp {
             baselines: Vec::new(),
             image_path: None,
             image: None,
-            viewer_angle: 0.7,
-            viewer_zoom: 1.0,
+            viewer_angle: viewer::DEFAULT_ANGLE,
+            viewer_tilt: viewer::DEFAULT_TILT,
+            viewer_zoom: viewer::DEFAULT_ZOOM,
             show_3d: false,
             new_part_open: false,
             new_part_name: String::new(),
@@ -774,8 +776,9 @@ impl EdmApp {
             }
             Action::ExportBomCsv => self.export_bom_csv(),
             Action::ResetView => {
-                self.viewer_angle = 0.7;
-                self.viewer_zoom = 1.0;
+                self.viewer_angle = viewer::DEFAULT_ANGLE;
+                self.viewer_tilt = viewer::DEFAULT_TILT;
+                self.viewer_zoom = viewer::DEFAULT_ZOOM;
             }
         }
     }
@@ -1224,7 +1227,13 @@ impl EdmApp {
                     }
                 });
                 if has_mesh && self.show_3d {
-                    viewer::show(ui, &mesh, &mut self.viewer_angle, &mut self.viewer_zoom);
+                    viewer::show(
+                        ui,
+                        &mesh,
+                        &mut self.viewer_angle,
+                        &mut self.viewer_tilt,
+                        &mut self.viewer_zoom,
+                    );
                 } else {
                     self.draw_preview(ui, context, &part.number, &revision);
                 }
