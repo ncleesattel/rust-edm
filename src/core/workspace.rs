@@ -1333,6 +1333,78 @@ mod tests {
     }
 
     #[test]
+    fn assemblies_release_only_with_released_children_or_release_them_all() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let source = |name: &str, json: &str| -> Result<PathBuf> {
+            let path = temp.path().join(name);
+            write_sc(&path, json)?;
+            Ok(path)
+        };
+        // Tube A released and B.1 in work; the assembly keeps using the released A.1.
+        let tube = project.create_part("Tube", PartKind::Part, "TEL-0001_tube", "", &[source("tube.sc", "{}")?])?;
+        project.release(&tube.number, "A.1")?;
+        project.revise(&tube.number, "next")?;
+        let bolt = project.create_part("Bolt", PartKind::Part, "TEL-0002_bolt", "", &[source("bolt.sc", "{}")?])?;
+        let set = project.create_part(
+            "Bracket set",
+            PartKind::Assembly,
+            "TEL-0003_bracket_set",
+            "",
+            &[source(
+                "set.sc",
+                r#"{"links":{"1":{"path":"../../TEL-0002/A.1/model.sc"}},"occurrences":[{"component":1},{"component":1}]}"#,
+            )?],
+        )?;
+        let top = project.create_part(
+            "Telescope",
+            PartKind::Assembly,
+            "TEL-0004_telescope",
+            "",
+            &[source(
+                "top.sc",
+                r#"{"links":{"1":{"path":"../../TEL-0001/A.1/model.sc"},"2":{"path":"../../TEL-0003/A.1/model.sc"}},"occurrences":[{"component":1},{"component":2}]}"#,
+            )?],
+        )?;
+        assert_eq!(
+            project.bom_revisions(&top.number, &project.revision(&top.number, "A.1")?)?,
+            [("TEL-0001".to_owned(), "A.1".to_owned()), ("TEL-0003".to_owned(), "A.1".to_owned())]
+        );
+        let unreleased = project.unreleased_children(&top.number, "A.1")?;
+        assert_eq!(
+            unreleased.iter().map(|item| (item.number.as_str(), item.revision.as_str())).collect::<Vec<_>>(),
+            [("TEL-0002", "A.1"), ("TEL-0003", "A.1")],
+            "children first, released tube A.1 not listed"
+        );
+        let error = project.release(&top.number, "A.1").unwrap_err().to_string();
+        assert!(error.contains("TEL-0002 A.1") && error.contains("TEL-0003 A.1"), "{error}");
+
+        // A checked-out child blocks the release of the whole tree, and nothing is released.
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace)?;
+        project.lock_workspace(&bolt.number, &workspace)?;
+        let error = project.release_with_children(&top.number, "A.1").unwrap_err().to_string();
+        assert!(error.contains("TEL-0002 A.1 is checked out"), "{error}");
+        for number in [&bolt.number, &set.number, &top.number] {
+            assert_eq!(project.revision(number, "A.1")?.state, RevisionState::InWork);
+        }
+        fs::remove_file(project.part_dir(&bolt.number).join("lock.toml"))?;
+
+        let released = project.release_with_children(&top.number, "A.1")?;
+        assert_eq!(
+            released.iter().map(|(number, revision)| (number.as_str(), revision.id.as_str())).collect::<Vec<_>>(),
+            [("TEL-0002", "A.1"), ("TEL-0003", "A.1"), ("TEL-0004", "A.1")]
+        );
+        for number in [&bolt.number, &set.number, &top.number] {
+            assert_eq!(project.revision(number, "A.1")?.state, RevisionState::Released);
+        }
+        assert_eq!(project.revision(&tube.number, "B.1")?.state, RevisionState::InWork);
+        assert!(project.unreleased_children(&top.number, "A.1")?.is_empty());
+        assert!(project.release(&top.number, "A.1").is_err(), "already released");
+        Ok(())
+    }
+
+    #[test]
     fn checkin_adds_parts_inserted_straight_from_the_project_folder() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;

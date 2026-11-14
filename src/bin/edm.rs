@@ -64,10 +64,14 @@ enum Command {
         #[arg(long, default_value = "")]
         comment: String,
     },
+    /// Release a revision; assemblies need all their parts released first
     Release {
         project: PathBuf,
         number: String,
         revision: String,
+        /// Also release every unreleased part and sub-assembly below it
+        #[arg(long)]
+        with_children: bool,
     },
     List {
         project: PathBuf,
@@ -272,9 +276,25 @@ fn run() -> Result<()> {
             project,
             number,
             revision,
+            with_children,
         } => {
-            let revision = Project::open(project)?.release(&number, &revision)?;
-            println!("Released {} {}", number, revision.id);
+            let project = Project::open(project)?;
+            if with_children {
+                for (number, revision) in project.release_with_children(&number, &revision)? {
+                    println!("Released {} {}", number, revision.id);
+                }
+            } else {
+                let unreleased = project.unreleased_children(&number, &revision)?;
+                if !unreleased.is_empty() {
+                    eprintln!("{number} {revision} uses parts that are not released:");
+                    for item in &unreleased {
+                        eprintln!("  {} {} {} ({:?})", item.number, item.revision, item.name, item.state);
+                    }
+                    anyhow::bail!("release them first, or use --with-children to release them all");
+                }
+                let revision = project.release(&number, &revision)?;
+                println!("Released {} {}", number, revision.id);
+            }
         }
         Command::List { project } => {
             let project = Project::open(project)?;

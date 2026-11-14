@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result};
 use eframe::egui;
 use rust_edm::core::{
-    BomEntry, Part, PartKind, Project, ProjectConfig, Revision, RevisionState,
+    BomEntry, Part, PartKind, Project, ProjectConfig, ReleaseItem, Revision, RevisionState,
     solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
     step_import::{ImportOptions, ImportReport, import_step, read_structure},
     stepfile::StepStructure,
@@ -176,6 +176,16 @@ struct RemovalDialog {
     error: Option<String>,
 }
 
+/// Asks whether to release an assembly together with its unreleased parts and sub-assemblies.
+struct ReleaseDialog {
+    number: String,
+    revision: String,
+    title: String,
+    /// Unreleased revisions below the assembly, children first.
+    items: Vec<ReleaseItem>,
+    error: Option<String>,
+}
+
 pub struct EdmApp {
     project_path: Option<PathBuf>,
     project: Option<Project>,
@@ -219,6 +229,7 @@ pub struct EdmApp {
     baseline_name: Option<String>,
     open_choice: Option<String>,
     removal: Option<RemovalDialog>,
+    release: Option<ReleaseDialog>,
     step_import: Option<StepImportDialog>,
     status_rows: Option<Vec<(String, bool)>>,
 }
@@ -267,6 +278,7 @@ impl EdmApp {
             baseline_name: None,
             open_choice: None,
             removal: None,
+            release: None,
             step_import: None,
             status_rows: None,
         };
@@ -672,10 +684,33 @@ impl EdmApp {
                 let (Some(project), Some(number)) = (&self.project, number) else {
                     return;
                 };
-                let result = project
-                    .latest_revision(&number)
-                    .and_then(|revision| project.release(&number, &revision.id));
-                self.message = match result {
+                let revision = match project.latest_revision(&number) {
+                    Ok(revision) => revision,
+                    Err(error) => {
+                        self.message = format!("Could not release: {error:#}");
+                        return;
+                    }
+                };
+                // Unreleased parts below an assembly: ask whether to release the whole tree.
+                match project.unreleased_children(&number, &revision.id) {
+                    Ok(items) if !items.is_empty() => {
+                        let name = project.part(&number).map(|part| part.name).unwrap_or_default();
+                        self.release = Some(ReleaseDialog {
+                            title: format!("{number} {name} {}", revision.id),
+                            number,
+                            revision: revision.id,
+                            items,
+                            error: None,
+                        });
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.message = format!("Could not release: {error:#}");
+                        return;
+                    }
+                }
+                self.message = match project.release(&number, &revision.id) {
                     Ok(revision) => format!("Released {number} {}", revision.id),
                     Err(error) => format!("Could not release: {error:#}"),
                 };
@@ -1249,7 +1284,108 @@ impl EdmApp {
         self.baseline_dialog(context);
         self.open_choice_dialog(context);
         self.removal_dialog(context);
+        self.release_dialog(context);
         self.status_window(context);
+    }
+
+    fn release_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.release.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let warning = egui::Color32::from_rgb(198, 40, 40);
+        let problems: Vec<String> = dialog.items.iter().filter_map(ReleaseItem::problem).collect();
+        egui::Window::new("Release")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(context, |ui| {
+                ui.label(egui::RichText::new(&dialog.title).strong());
+                ui.add_space(4.0);
+                ui.label("An assembly can only be released when all its parts and sub-assemblies are released. These are not released yet:");
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    egui::Grid::new("release-items")
+                        .num_columns(4)
+                        .striped(true)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            for heading in ["Number", "Name", "Revision", "State"] {
+                                ui.label(egui::RichText::new(heading).strong());
+                            }
+                            ui.end_row();
+                            for item in &dialog.items {
+                                ui.label(&item.number);
+                                ui.label(&item.name);
+                                ui.label(&item.revision);
+                                let state = match (&item.state, item.locked) {
+                                    (RevisionState::Obsolete, _) => "Obsolete",
+                                    (_, true) => "In work, checked out",
+                                    _ => "In work",
+                                };
+                                if item.problem().is_some() {
+                                    ui.label(egui::RichText::new(state).color(warning));
+                                } else {
+                                    ui.label(state);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                for problem in &problems {
+                    ui.label(egui::RichText::new(format!("Cannot release: {problem}.")).color(warning));
+                }
+                if problems.is_empty() {
+                    ui.label("Release all of them, children first, and then the assembly? Released revisions become read-only.");
+                }
+                if let Some(error) = &dialog.error {
+                    ui.label(egui::RichText::new(error).color(warning));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let label = format!("Release all ({})", dialog.items.len() + 1);
+                    if ui
+                        .add_enabled(problems.is_empty(), egui::Button::image_and_text(Icon::Release.image(18.0), label))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !confirm {
+            self.release = Some(dialog);
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        match project.release_with_children(&dialog.number, &dialog.revision) {
+            Ok(released) => {
+                self.message = format!(
+                    "Released {}",
+                    released
+                        .iter()
+                        .map(|(number, revision)| format!("{number} {}", revision.id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                self.reload();
+            }
+            Err(error) => {
+                self.message = format!("Could not release: {error:#}");
+                dialog.error = Some(format!("{error:#}"));
+                self.release = Some(dialog);
+            }
+        }
     }
 
     fn removal_dialog(&mut self, context: &egui::Context) {

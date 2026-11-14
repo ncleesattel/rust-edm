@@ -12,4 +12,4 @@ pub use model::{
     Baseline, BaselinePart, BomEntry, Part, PartKind, ProjectConfig, Revision, RevisionFile,
     RevisionState,
 };
-pub use project::Project;
+pub use project::{Project, ReleaseItem};

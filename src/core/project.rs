@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -11,6 +11,30 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::model::{Part, PartKind, ProjectConfig, Revision, RevisionFile, RevisionState};
+
+/// A revision below an assembly that is not released yet (see [`Project::unreleased_children`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseItem {
+    pub number: String,
+    pub name: String,
+    pub revision: String,
+    pub state: RevisionState,
+    /// The part is checked out to a workspace and must be checked in first.
+    pub locked: bool,
+}
+
+impl ReleaseItem {
+    /// Why this revision cannot be released automatically, if it cannot.
+    pub fn problem(&self) -> Option<String> {
+        if self.state == RevisionState::Obsolete {
+            Some(format!("{} {} is obsolete", self.number, self.revision))
+        } else if self.locked {
+            Some(format!("{} {} is checked out; check it in first", self.number, self.revision))
+        } else {
+            None
+        }
+    }
+}
 
 const CONFIG_FILE: &str = "edm-project.toml";
 const LEGACY_CONFIG_FILE: &str = "edm-vault.toml";
@@ -386,16 +410,147 @@ impl Project {
         Ok(revision)
     }
 
+    /// The child revisions (number, revision id) a revision uses. An assembly stored in the project
+    /// links to exact revision folders (`../../TEL-0001/A.2/model.sc`); children whose link names
+    /// no existing revision folder fall back to their latest revision.
+    pub fn bom_revisions(&self, number: &str, revision: &Revision) -> Result<Vec<(String, String)>> {
+        let bom = self.effective_bom(number, revision)?;
+        if bom.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut linked: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(model) = revision
+            .files
+            .iter()
+            .find(|file| file.name.to_ascii_lowercase().ends_with(".sc"))
+        {
+            let model = self.revision_dir(number, &revision.id).join(&model.name);
+            if let Ok(document) = super::scfile::read_sc(&model) {
+                for link in &document.links {
+                    let path = Path::new(link);
+                    let name = |path: Option<&Path>| {
+                        path.and_then(Path::file_name)
+                            .and_then(|name| name.to_str())
+                            .map(str::to_owned)
+                    };
+                    let (Some(rev), Some(child)) = (
+                        name(path.parent()),
+                        name(path.parent().and_then(Path::parent)),
+                    ) else {
+                        continue;
+                    };
+                    if safe_name(&child)
+                        && safe_name(&rev)
+                        && self.revision_dir(&child, &rev).join("rev.toml").exists()
+                    {
+                        linked.insert(child, rev);
+                    }
+                }
+            }
+        }
+        let mut result = Vec::new();
+        for entry in bom {
+            let rev = match linked.get(&entry.number) {
+                Some(rev) => rev.clone(),
+                None => self.latest_revision(&entry.number)?.id,
+            };
+            result.push((entry.number, rev));
+        }
+        Ok(result)
+    }
+
+    /// Every revision below `number`/`revision_id` (at any depth) that is not released, in the
+    /// order they have to be released: children before the assemblies that use them.
+    pub fn unreleased_children(&self, number: &str, revision_id: &str) -> Result<Vec<ReleaseItem>> {
+        let mut items = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut path = vec![number.to_owned()];
+        self.collect_unreleased(number, revision_id, &mut path, &mut visited, &mut items)?;
+        Ok(items)
+    }
+
+    fn collect_unreleased(
+        &self,
+        number: &str,
+        revision_id: &str,
+        path: &mut Vec<String>,
+        visited: &mut BTreeSet<(String, String)>,
+        items: &mut Vec<ReleaseItem>,
+    ) -> Result<()> {
+        let revision = self.revision(number, revision_id)?;
+        for (child, child_rev) in self.bom_revisions(number, &revision)? {
+            // Assemblies that (wrongly) contain themselves must not recurse forever.
+            if path.contains(&child) || !visited.insert((child.clone(), child_rev.clone())) {
+                continue;
+            }
+            path.push(child.clone());
+            self.collect_unreleased(&child, &child_rev, path, visited, items)?;
+            path.pop();
+            let state = self.revision(&child, &child_rev)?.state;
+            if state != RevisionState::Released {
+                items.push(ReleaseItem {
+                    name: self.part(&child).map(|part| part.name).unwrap_or_default(),
+                    locked: self.part_dir(&child).join("lock.toml").exists(),
+                    number: child,
+                    revision: child_rev,
+                    state,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases a revision. An assembly can only be released when every part and sub-assembly
+    /// it uses is released; use [`Project::release_with_children`] to release those as well.
     pub fn release(&self, number: &str, revision_id: &str) -> Result<Revision> {
+        self.check_releasable(number, revision_id)?;
+        let unreleased = self.unreleased_children(number, revision_id)?;
+        ensure!(
+            unreleased.is_empty(),
+            "{number} {revision_id} uses parts that are not released: {}; release them first",
+            unreleased
+                .iter()
+                .map(|item| format!("{} {}", item.number, item.revision))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        self.release_one(number, revision_id)
+    }
+
+    /// Releases a revision together with every unreleased revision below it, children first.
+    /// Nothing is released if any of them cannot be (checked out or obsolete).
+    pub fn release_with_children(
+        &self,
+        number: &str,
+        revision_id: &str,
+    ) -> Result<Vec<(String, Revision)>> {
+        self.check_releasable(number, revision_id)?;
+        let unreleased = self.unreleased_children(number, revision_id)?;
+        let problems: Vec<String> = unreleased.iter().filter_map(ReleaseItem::problem).collect();
+        ensure!(problems.is_empty(), "cannot release: {}", problems.join("; "));
+        let mut released = Vec::new();
+        for item in &unreleased {
+            released.push((item.number.clone(), self.release_one(&item.number, &item.revision)?));
+        }
+        released.push((number.to_owned(), self.release_one(number, revision_id)?));
+        Ok(released)
+    }
+
+    fn check_releasable(&self, number: &str, revision_id: &str) -> Result<()> {
         ensure!(
             !self.part_dir(number).join("lock.toml").exists(),
             "part is checked out in a workspace"
         );
-        let mut revision = self.revision(number, revision_id)?;
         ensure!(
-            revision.state == RevisionState::InWork,
+            self.revision(number, revision_id)?.state == RevisionState::InWork,
             "only an in-work revision can be released"
         );
+        Ok(())
+    }
+
+    fn release_one(&self, number: &str, revision_id: &str) -> Result<Revision> {
+        self.check_releasable(number, revision_id)?;
+        let mut revision = self.revision(number, revision_id)?;
         revision.state = RevisionState::Released;
         write_toml(
             &self.revision_dir(number, revision_id).join("rev.toml"),

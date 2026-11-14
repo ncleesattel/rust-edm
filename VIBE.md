@@ -149,7 +149,7 @@ All types are `serde`-serializable and stored as TOML.
 ### 5.2 Revision Lifecycle
 
 - **A.1** is always `InWork`.
-- **Release**: `Project::release(number, revision_id)` — sets state to `Released`, makes files read-only.
+- **Release**: `Project::release(number, revision_id)` — sets state to `Released`, makes files read-only. **Refused for an assembly while any revision below it (any depth) is not released.** `Project::unreleased_children` lists those (children first); `Project::release_with_children` releases them all and then the assembly, and releases nothing if any is checked out or obsolete. The child revision used is the exact folder the stored assembly links to (`../../TEL-0001/A.1/model.sc`, via `Project::bom_revisions`), falling back to the latest revision. The GUI Release button opens a confirmation window listing the unreleased children; CLI: `release … --with-children`.
 - **Revise**: `Project::revise(number, comment)` — only on Released/Obsolete. Creates the next major revision (`B.1`, `C.1`, …). Copies all files from the previous revision. Refused if the current InWork revision isn't released first.
 - **Check-in on InWork**: Creates the next iteration (`A.2`, `A.3`, …). Copies unchanged files from the previous iteration, then overwrites changed ones.
 
@@ -348,6 +348,7 @@ Each row has an icon (part/assembly), number, name, revision, quantity, and lock
 - **New project**: Name, location, folder name (suggested), prefix, digits, SolidCraft CLI path.
 - **New part**: Name, kind, file stem, description, file picker for `.sc` and optional files.
 - **New assembly**: Checkboxes for each part with quantity input.
+- **Release**: when the assembly has unreleased children, lists them (blocked ones in red) and offers "Release all".
 - **Delete/Remove confirmation**: Shows what will happen, warns about released revisions, explains blockers, has a discard-changes checkbox.
 - **Status**: Lists modified and new files in the workspace.
 - **Baseline**: Name input, saves current workspace revisions.
@@ -368,7 +369,7 @@ All commands take the project path as the first argument (except `status` which 
 | `new <project> <name> --kind --stem --description --files` | Create a new part/assembly |
 | `add <project> <number> <files...>` | Add files to the latest InWork revision |
 | `revise <project> <number> --comment` | Start a new major revision |
-| `release <project> <number> <revision>` | Release a revision |
+| `release <project> <number> <revision> [--with-children]` | Release a revision; assemblies need released children, or `--with-children` releases the whole tree |
 | `list <project>` | List all parts |
 | `show <project> <number>` | Show part details, revisions, BOM |
 | `checkout <project> <number> <workspace> --config` | Check out a part tree |
