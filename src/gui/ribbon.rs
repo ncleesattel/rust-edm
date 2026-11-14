@@ -29,6 +29,7 @@ pub enum Icon {
     Part,
     Assembly,
     Locked,
+    Released,
 }
 
 impl Icon {
@@ -62,6 +63,7 @@ impl Icon {
             Icon::Part => egui::include_image!("../../assets/icons/part.svg"),
             Icon::Assembly => egui::include_image!("../../assets/icons/assembly.svg"),
             Icon::Locked => egui::include_image!("../../assets/icons/locked.svg"),
+            Icon::Released => egui::include_image!("../../assets/icons/released.svg"),
         }
     }
 

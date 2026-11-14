@@ -36,6 +36,22 @@ impl ReleaseItem {
     }
 }
 
+/// An assembly that [`Project::update_parents`] brought up to date (or could not).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParentUpdate {
+    pub number: String,
+    pub name: String,
+    /// The revision that linked to older parts.
+    pub from: String,
+    /// The new revision, `None` when the assembly could not be updated.
+    pub revision: Option<String>,
+    pub problem: Option<String>,
+}
+
+fn is_model_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".sc")
+}
+
 const CONFIG_FILE: &str = "edm-project.toml";
 const LEGACY_CONFIG_FILE: &str = "edm-vault.toml";
 
@@ -563,6 +579,159 @@ impl Project {
         set_writable(&revision_dir.join("rev.toml"), false)?;
         set_writable(&revision_dir, false)?;
         Ok(revision)
+    }
+
+    /// Starts a new major revision (`B.1`) and then gives every assembly above the part a new
+    /// in-work revision that uses it (see [`Project::update_parents`]).
+    pub fn revise_with_parents(
+        &self,
+        number: &str,
+        comment: &str,
+    ) -> Result<(Revision, Vec<ParentUpdate>)> {
+        let revision = self.revise(number, comment)?;
+        let parents = self.update_parents(&[number.to_owned()])?;
+        Ok((revision, parents))
+    }
+
+    /// Brings the assemblies above `changed` up to date, bottom-up to the top assemblies: every
+    /// assembly whose latest revision links to an older revision of one of its parts gets a new
+    /// revision linking to the latest ones. A released assembly is revised (`A` → `B.1`), an
+    /// in-work one gets its next iteration (`B.1` → `B.2`). Checked-out assemblies are left alone
+    /// (their workspace check-in updates them) and reported with a problem.
+    pub fn update_parents(&self, changed: &[String]) -> Result<Vec<ParentUpdate>> {
+        let mut parents_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut children_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for part in self.list_parts()? {
+            let Ok(revision) = self.latest_revision(&part.number) else {
+                continue;
+            };
+            if revision.state == RevisionState::Obsolete {
+                continue;
+            }
+            let bom = self.effective_bom(&part.number, &revision).unwrap_or_default();
+            for child in &bom {
+                parents_of
+                    .entry(child.number.clone())
+                    .or_default()
+                    .push(part.number.clone());
+            }
+            children_of.insert(
+                part.number.clone(),
+                bom.into_iter().map(|child| child.number).collect(),
+            );
+        }
+        let mut affected = BTreeSet::new();
+        let mut stack: Vec<String> = changed.to_vec();
+        while let Some(number) = stack.pop() {
+            for parent in parents_of.get(&number).into_iter().flatten() {
+                if affected.insert(parent.clone()) {
+                    stack.push(parent.clone());
+                }
+            }
+        }
+        // Children first, so a sub-assembly has its new revision before its parent links to it.
+        fn visit(
+            number: &str,
+            children_of: &BTreeMap<String, Vec<String>>,
+            affected: &BTreeSet<String>,
+            seen: &mut BTreeSet<String>,
+            order: &mut Vec<String>,
+        ) {
+            if !affected.contains(number) || !seen.insert(number.to_owned()) {
+                return;
+            }
+            for child in children_of.get(number).into_iter().flatten() {
+                visit(child, children_of, affected, seen, order);
+            }
+            order.push(number.to_owned());
+        }
+        let mut order = Vec::new();
+        let mut seen = BTreeSet::new();
+        for number in &affected {
+            visit(number, &children_of, &affected, &mut seen, &mut order);
+        }
+
+        let mut updates = Vec::new();
+        for number in order {
+            let revision = self.latest_revision(&number)?;
+            let mut targets = BTreeMap::new();
+            for (child, linked) in self.bom_revisions(&number, &revision)? {
+                let Ok(current) = self.latest_revision(&child) else {
+                    continue;
+                };
+                if current.state == RevisionState::Obsolete || current.id == linked {
+                    continue;
+                }
+                if let Some(model) = current.files.iter().find(|file| is_model_name(&file.name)) {
+                    targets.insert(
+                        child.clone(),
+                        super::scfile::LinkTarget {
+                            path: format!("../../{child}/{}/{}", current.id, model.name),
+                            sha256: model.sha256.clone(),
+                        },
+                    );
+                }
+            }
+            if targets.is_empty() {
+                continue;
+            }
+            let mut update = ParentUpdate {
+                name: self.part(&number).map(|part| part.name).unwrap_or_default(),
+                number: number.clone(),
+                from: revision.id.clone(),
+                revision: None,
+                problem: None,
+            };
+            if self.part_dir(&number).join("lock.toml").exists() {
+                update.problem = Some(format!(
+                    "{number} {} is checked out; check it in to use the latest parts",
+                    revision.id
+                ));
+                updates.push(update);
+                continue;
+            }
+            let comment = format!(
+                "Updated to {}",
+                targets
+                    .iter()
+                    .map(|(child, target)| {
+                        let revision = Path::new(&target.path)
+                            .parent()
+                            .and_then(Path::file_name)
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        format!("{child} {revision}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let created = match revision.state {
+                RevisionState::Released => self.revise(&number, &comment)?,
+                RevisionState::InWork => self.checkin_files(&number, &[], revision.bom.clone())?,
+                RevisionState::Obsolete => continue,
+            };
+            let directory = self.revision_dir(&number, &created.id);
+            let mut created = self.revision(&number, &created.id)?;
+            created.comment = comment;
+            if let Some(model) = created.files.iter().find(|file| is_model_name(&file.name)) {
+                let model = directory.join(&model.name);
+                let resolver = self.part_resolver()?;
+                super::scfile::rewrite_part_links(&model, &resolver, &targets)
+                    .with_context(|| format!("updating the links of {number} {}", created.id))?;
+                if let Ok(document) = super::scfile::read_sc_resolved(&model, &resolver) {
+                    created.bom = document.bom;
+                    created.bom.retain(|child| child.number != number);
+                }
+            }
+            self.generate_revision_previews(&directory, &mut created.files);
+            for file in &mut created.files {
+                file.sha256 = Self::hash_file(directory.join(&file.name))?;
+            }
+            write_toml(&directory.join("rev.toml"), &created)?;
+            update.revision = Some(created.id);
+            updates.push(update);
+        }
+        Ok(updates)
     }
 
     pub fn update_revision(&self, number: &str, revision: &Revision) -> Result<()> {

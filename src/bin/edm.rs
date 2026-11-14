@@ -3,13 +3,14 @@ use std::{path::PathBuf, process};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use rust_edm::core::{
-    PartKind, Project, ProjectConfig,
+    ParentUpdate, PartKind, Project, ProjectConfig,
     demo::create_telescope_demo,
     solidcraft::{detect_app, generate_previews, open_in_app, resolve_app},
     step_import::{ImportOptions, import_step, read_structure},
     workspace::{
-        add_to_workspace, checkin, checkout, default_view_dir, delete_part, new_assembly,
-        open_read_only_view, read_manifest, remove_from_workspace, save_baseline, status,
+        add_to_workspace, checkin_report, checkout, default_view_dir, delete_part, new_assembly,
+        open_read_only_view, read_manifest, remove_from_workspace, save_baseline, select_revision,
+        status,
     },
 };
 
@@ -73,8 +74,12 @@ enum Command {
         #[arg(long)]
         with_children: bool,
     },
+    /// List the parts with the revision a configuration uses
     List {
         project: PathBuf,
+        /// latest, released or baseline:<name>
+        #[arg(long, default_value = "latest")]
+        config: String,
     },
     Show {
         project: PathBuf,
@@ -269,8 +274,9 @@ fn run() -> Result<()> {
             number,
             comment,
         } => {
-            let revision = Project::open(project)?.revise(&number, &comment)?;
+            let (revision, parents) = Project::open(project)?.revise_with_parents(&number, &comment)?;
             println!("Started {} {}", number, revision.id);
+            print_parent_updates(&parents);
         }
         Command::Release {
             project,
@@ -296,10 +302,13 @@ fn run() -> Result<()> {
                 println!("Released {} {}", number, revision.id);
             }
         }
-        Command::List { project } => {
+        Command::List { project, config } => {
             let project = Project::open(project)?;
             for part in project.list_parts()? {
-                let revision = project.latest_revision(&part.number)?;
+                let Ok(revision) = select_revision(&project, &part.number, &config) else {
+                    println!("{}  {}  -", part.number, part.name);
+                    continue;
+                };
                 println!(
                     "{}  {}  {} {}",
                     part.number,
@@ -427,13 +436,14 @@ fn run() -> Result<()> {
         }
         Command::Checkin { project, workspace } => {
             let project = Project::open(project)?;
-            let revisions = checkin(&project, &workspace)?;
-            if revisions.is_empty() {
+            let report = checkin_report(&project, &workspace)?;
+            if report.revisions.is_empty() {
                 println!("Nothing to check in");
             }
-            for revision in revisions {
-                println!("Checked in {}", revision.id);
+            for (number, revision) in &report.revisions {
+                println!("Checked in {number} {}", revision.id);
             }
+            print_parent_updates(&report.parents);
         }
         Command::Status { workspace } => {
             let mut dirty = false;
@@ -488,4 +498,17 @@ fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_parent_updates(parents: &[ParentUpdate]) {
+    for parent in parents {
+        match (&parent.revision, &parent.problem) {
+            (Some(revision), _) => println!(
+                "Updated assembly {} {}: {} -> {revision}",
+                parent.number, parent.name, parent.from
+            ),
+            (None, Some(problem)) => eprintln!("warning: not updated: {problem}"),
+            (None, None) => {}
+        }
+    }
 }

@@ -12,7 +12,9 @@ use super::scfile::{
     LinkTarget, PartResolver, part_number_from_path, read_sc, read_sc_resolved, rewrite_links_with,
     rewrite_part_links,
 };
-use super::{Baseline, BaselinePart, Part, PartKind, Project, Revision, RevisionState};
+use super::{
+    Baseline, BaselinePart, ParentUpdate, Part, PartKind, Project, Revision, RevisionState,
+};
 
 const MANIFEST: &str = ".edm/workspace.toml";
 
@@ -450,7 +452,8 @@ fn relink_entries(
     Ok(())
 }
 
-fn select_revision(project: &Project, number: &str, configuration: &str) -> Result<Revision> {
+/// The revision of `number` a configuration (`latest`, `released`, `baseline:<name>`) uses.
+pub fn select_revision(project: &Project, number: &str, configuration: &str) -> Result<Revision> {
     if let Some(name) = configuration.strip_prefix("baseline:") {
         ensure!(safe_name(name), "invalid baseline name");
         let baseline: Baseline = read_toml(
@@ -866,6 +869,24 @@ fn checkin_order(
 }
 
 pub fn checkin(project: &Project, workspace: impl AsRef<Path>) -> Result<Vec<Revision>> {
+    Ok(checkin_report(project, workspace)?
+        .revisions
+        .into_iter()
+        .map(|(_, revision)| revision)
+        .collect())
+}
+
+/// What a check-in stored: the new revisions of the workspace parts, and the assemblies outside
+/// the workspace that were brought up to date to use them.
+#[derive(Debug, Default)]
+pub struct CheckinReport {
+    pub revisions: Vec<(String, Revision)>,
+    pub parents: Vec<ParentUpdate>,
+}
+
+/// Checks in a workspace; assemblies above the checked-in parts that are not in the workspace
+/// get new revisions linking to them ([`Project::update_parents`]).
+pub fn checkin_report(project: &Project, workspace: impl AsRef<Path>) -> Result<CheckinReport> {
     let workspace = workspace.as_ref();
     let mut manifest = read_manifest(workspace)?;
     ensure!(
@@ -991,12 +1012,21 @@ pub fn checkin(project: &Project, workspace: impl AsRef<Path>) -> Result<Vec<Rev
             }
         }
         project.unlock_workspace(&entry.number, workspace)?;
-        updated.push(revision);
+        updated.push((entry.number.clone(), revision));
         manifest.entries[index] = entry;
         write_manifest(workspace, &manifest)?;
     }
     write_manifest(workspace, &manifest)?;
-    Ok(updated)
+    let numbers: Vec<String> = updated.iter().map(|(number, _)| number.clone()).collect();
+    let parents = if numbers.is_empty() {
+        Vec::new()
+    } else {
+        project.update_parents(&numbers)?
+    };
+    Ok(CheckinReport {
+        revisions: updated,
+        parents,
+    })
 }
 
 fn rewrite_workspace_entry_links(
@@ -1329,6 +1359,110 @@ mod tests {
         assert_eq!(project.revisions(&tube.number)?.len(), 1);
         assert!(status(&workspace)?.iter().all(|(_, changed)| !changed));
         assert!(project.locked_workspaces()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn new_part_revisions_give_the_assemblies_above_them_new_revisions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let source = |name: &str, json: &str| -> Result<PathBuf> {
+            let path = temp.path().join(name);
+            write_sc(&path, json)?;
+            Ok(path)
+        };
+        let links = |number: &str, revision: &str| -> Result<Vec<String>> {
+            let revision = project.revision(number, revision)?;
+            let mut links = read_sc(project.revision_dir(number, &revision.id).join("model.sc"))?.links;
+            links.sort();
+            Ok(links)
+        };
+        let tube = project.create_part("Tube", PartKind::Part, "TEL-0001_tube", "", &[source("tube.sc", "{}")?])?;
+        let bolt = project.create_part("Bolt", PartKind::Part, "TEL-0002_bolt", "", &[source("bolt.sc", "{}")?])?;
+        let set = project.create_part(
+            "Bracket set",
+            PartKind::Assembly,
+            "TEL-0003_bracket_set",
+            "",
+            &[source(
+                "set.sc",
+                r#"{"links":{"1":{"path":"../../TEL-0002/A.1/model.sc"}},"occurrences":[{"component":1},{"component":1}]}"#,
+            )?],
+        )?;
+        let top = project.create_part(
+            "Telescope",
+            PartKind::Assembly,
+            "TEL-0004_telescope",
+            "",
+            &[source(
+                "top.sc",
+                r#"{"links":{"1":{"path":"../../TEL-0001/A.1/model.sc"},"2":{"path":"../../TEL-0003/A.1/model.sc"}},"occurrences":[{"component":1},{"component":2}]}"#,
+            )?],
+        )?;
+        project.release_with_children(&top.number, "A.1")?;
+
+        // Revising the bolt revises the released bracket set and the telescope above it.
+        let (revision, parents) = project.revise_with_parents(&bolt.number, "longer bolt")?;
+        assert_eq!(revision.id, "B.1");
+        assert_eq!(
+            parents
+                .iter()
+                .map(|parent| (parent.number.as_str(), parent.from.as_str(), parent.revision.as_deref()))
+                .collect::<Vec<_>>(),
+            [(set.number.as_str(), "A.1", Some("B.1")), (top.number.as_str(), "A.1", Some("B.1"))],
+            "children first"
+        );
+        assert_eq!(links(&set.number, "B.1")?, ["../../TEL-0002/B.1/model.sc"]);
+        assert_eq!(
+            links(&top.number, "B.1")?,
+            ["../../TEL-0001/A.1/model.sc", "../../TEL-0003/B.1/model.sc"]
+        );
+        let set_b1 = project.revision(&set.number, "B.1")?;
+        assert_eq!(set_b1.state, RevisionState::InWork);
+        assert_eq!(set_b1.bom.iter().map(|child| (child.number.as_str(), child.qty)).collect::<Vec<_>>(), [("TEL-0002", 2)]);
+        assert_eq!(
+            set_b1.files.iter().find(|file| file.name == "model.sc").unwrap().sha256,
+            Project::hash_file(project.revision_dir(&set.number, "B.1").join("model.sc"))?
+        );
+        // The released revisions are untouched and still what "latest released" uses.
+        assert_eq!(links(&top.number, "A.1")?, ["../../TEL-0001/A.1/model.sc", "../../TEL-0003/A.1/model.sc"]);
+        assert_eq!(select_revision(&project, &top.number, "released")?.id, "A.1");
+        assert_eq!(select_revision(&project, &top.number, "latest")?.id, "B.1");
+        // Releasing the new top revision needs exactly the new revisions below it.
+        assert_eq!(
+            project
+                .unreleased_children(&top.number, "B.1")?
+                .iter()
+                .map(|item| format!("{} {}", item.number, item.revision))
+                .collect::<Vec<_>>(),
+            ["TEL-0002 B.1", "TEL-0003 B.1"]
+        );
+
+        // A check-in of the bolt alone gives the in-work assemblies their next iteration.
+        let workspace = temp.path().join("workspace");
+        checkout(&project, &bolt.number, &workspace, "latest")?;
+        write_sc(&workspace.join("TEL-0002_bolt.sc"), r#"{"metadata":{"description":"M4x25"}}"#)?;
+        let report = checkin_report(&project, &workspace)?;
+        assert_eq!(report.revisions.len(), 1);
+        assert_eq!(report.revisions[0].1.id, "B.2");
+        assert_eq!(
+            report.parents.iter().map(|parent| parent.revision.as_deref()).collect::<Vec<_>>(),
+            [Some("B.2"), Some("B.2")]
+        );
+        assert_eq!(links(&set.number, "B.2")?, ["../../TEL-0002/B.2/model.sc"]);
+        assert_eq!(links(&top.number, "B.2")?, ["../../TEL-0001/A.1/model.sc", "../../TEL-0003/B.2/model.sc"]);
+        // Nothing left to do: running it again changes nothing.
+        assert!(project.update_parents(&[bolt.number.clone()])?.is_empty());
+
+        // A checked-out assembly is not changed behind its workspace's back.
+        let other = temp.path().join("other");
+        fs::create_dir_all(&other)?;
+        project.lock_workspace(&top.number, &other)?;
+        let (_, parents) = project.revise_with_parents(&tube.number, "")?;
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0].revision, None);
+        assert!(parents[0].problem.as_deref().unwrap().contains("checked out"));
+        assert_eq!(project.latest_revision(&top.number)?.id, "B.2");
         Ok(())
     }
 

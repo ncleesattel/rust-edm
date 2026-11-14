@@ -152,6 +152,7 @@ All types are `serde`-serializable and stored as TOML.
 - **Release**: `Project::release(number, revision_id)` — sets state to `Released`, makes files read-only. **Refused for an assembly while any revision below it (any depth) is not released.** `Project::unreleased_children` lists those (children first); `Project::release_with_children` releases them all and then the assembly, and releases nothing if any is checked out or obsolete. The child revision used is the exact folder the stored assembly links to (`../../TEL-0001/A.1/model.sc`, via `Project::bom_revisions`), falling back to the latest revision. The GUI Release button opens a confirmation window listing the unreleased children; CLI: `release … --with-children`.
 - **Revise**: `Project::revise(number, comment)` — only on Released/Obsolete. Creates the next major revision (`B.1`, `C.1`, …). Copies all files from the previous revision. Refused if the current InWork revision isn't released first.
 - **Check-in on InWork**: Creates the next iteration (`A.2`, `A.3`, …). Copies unchanged files from the previous iteration, then overwrites changed ones.
+- **Parent assemblies follow (`Project::update_parents`)**: after a revise (`revise_with_parents`, used by GUI and CLI) or a workspace check-in (`checkin_report`), every assembly whose *latest* revision links to an older revision of a changed part gets a new revision, bottom-up to the top assembly: a Released assembly is revised (`A.1` → `B.1`), an InWork one gets its next iteration. The new `model.sc` links are rewritten to `../../<child>/<latest rev>/model.sc` (exact numbers kept), BOM/hashes/previews are regenerated, comment `Updated to TEL-0006 B.1, …`. Released revisions are never touched, so "Latest released" keeps the old consistent tree. Checked-out assemblies are skipped and reported as `ParentUpdate::problem` (their own check-in updates them). Running it again is a no-op.
 
 ### 5.3 Check-out
 
@@ -331,16 +332,17 @@ Buttons are enabled/disabled based on context (`Enabled` struct). Configuration 
 
 Two views, toggled by **List** / **Structure** buttons:
 - **List**: All parts sorted by number.
-- **Structure**: Product tree from the BOM of each assembly's latest revision. Assemblies before parts. Quantities shown for ×2 and above. Parts used by multiple assemblies appear under each. Cycles are detected and stopped.
+- **Structure**: Product tree from the BOM of each assembly's revision in the **configuration chosen on the Workspace tab** (`PartRow::shown`, via `workspace::select_revision`; `PartRow::latest` is still used for Revise/Release). Changing the configuration reloads the rows (`shown_configuration`). Parts without a revision in the configuration are greyed with "—". Assemblies before parts. Quantities shown for ×2 and above. Parts used by multiple assemblies appear under each. Cycles are detected and stopped.
 
-Each row has an icon (part/assembly), number, name, revision, quantity, and lock indicator. Right-click menu provides all actions. Double-click opens in SolidCraft.
+Each row has an icon (part/assembly), number, name, revision, quantity, a green check (`Icon::Released`, `assets/icons/released.svg`) when the shown revision is Released, and lock indicator. Right-click menu provides all actions. Double-click opens in SolidCraft.
 
 ### 8.4 Detail Tabs
 
+- All tabs (Info, Files, History, BOM, Viewer PNG/3MF) show the configuration's revision; Info also names the latest revision when it differs.
 - **Info**: Part number, name, kind, description, revision, state, comment, created date.
-- **Files**: List of files in the latest revision with SHA-256 hashes. Open button for drawings/reports.
+- **Files**: List of files in the shown revision with SHA-256 hashes. Open button for drawings/reports.
 - **History**: All revisions with state, comment, files, and BOM.
-- **BOM**: Indented multi-level parts list (`bom_lines()` in `app.rs`): sub-assemblies are expanded recursively from the latest revision of each assembly, with level, quantity in the parent and total quantity. Cycles are listed but not expanded; unknown numbers are shown as "(not in project)". **Export CSV…** (also on the View ribbon) writes `bom_csv()`: `Level,Structure,Number,Name,Type,Revision,State,Qty,Total qty`, top assembly at level 0, `Structure` indented with `..` per level.
+- **BOM**: Indented multi-level parts list (`bom_lines()` in `app.rs`): sub-assemblies are expanded recursively from each assembly's revision in the chosen configuration, with level, quantity in the parent and total quantity. Cycles are listed but not expanded; unknown numbers are shown as "(not in project)". **Export CSV…** (also on the View ribbon) writes `bom_csv()`: `Level,Structure,Number,Name,Type,Revision,State,Qty,Total qty`, top assembly at level 0, `Structure` indented with `..` per level.
 - **Viewer**: Either ISO PNG preview or interactive 3D viewer (3MF).
 
 ### 8.5 Dialogs
@@ -368,9 +370,9 @@ All commands take the project path as the first argument (except `status` which 
 | `init <project> --name --prefix --digits --solidcraft` | Create a new project |
 | `new <project> <name> --kind --stem --description --files` | Create a new part/assembly |
 | `add <project> <number> <files...>` | Add files to the latest InWork revision |
-| `revise <project> <number> --comment` | Start a new major revision |
+| `revise <project> <number> --comment` | Start a new major revision; assemblies above get new revisions too |
 | `release <project> <number> <revision> [--with-children]` | Release a revision; assemblies need released children, or `--with-children` releases the whole tree |
-| `list <project>` | List all parts |
+| `list <project> [--config latest/released/baseline:<name>]` | List all parts with the configuration's revision |
 | `show <project> <number>` | Show part details, revisions, BOM |
 | `checkout <project> <number> <workspace> --config` | Check out a part tree |
 | `add-to-workspace <project> <number> <workspace>` | Add to workspace without locking |
@@ -406,7 +408,7 @@ All commands take the project path as the first argument (except `status` which 
 
 - **3D viewer**: CPU-only, no GPU. Multi-million-triangle assemblies take about 1.5 s per full-quality frame in a debug build (a release build is much faster); the thinned preview keeps dragging usable.
 - **Read-only views**: Cached in `~/.cache/rust-edm/views/` and never cleaned up automatically.
-- **Structure view**: Follows the latest revision of each assembly, not the configuration (released/baseline) selected on the Workspace tab.
+- **Parent updates**: start from the *latest* revision of each assembly; a part used only by an older assembly revision triggers nothing. A checked-out assembly is skipped.
 - **Multi-user**: Not supported. Single lock file per part.
 - **Standard parts**: No separate library for bolts, nuts, etc. They are versioned like any other part.
 - **Git integration**: Optional and not implemented. The project folder could be a git repo with git-lfs, but the tool doesn't manage it.

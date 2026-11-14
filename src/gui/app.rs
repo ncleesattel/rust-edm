@@ -8,14 +8,15 @@ use std::{
 use anyhow::{Context, Result};
 use eframe::egui;
 use rust_edm::core::{
-    BomEntry, Part, PartKind, Project, ProjectConfig, ReleaseItem, Revision, RevisionState,
+    BomEntry, ParentUpdate, Part, PartKind, Project, ProjectConfig, ReleaseItem, Revision,
+    RevisionState,
     solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
     step_import::{ImportOptions, ImportReport, import_step, read_structure},
     stepfile::StepStructure,
     workspace::{
-        add_to_workspace, baselines, checkin, checkout, default_view_dir, delete_part,
+        add_to_workspace, baselines, checkin_report, checkout, default_view_dir, delete_part,
         is_workspace, new_assembly, open_read_only_view, read_manifest, remove_from_workspace,
-        save_baseline, status,
+        save_baseline, select_revision, status,
     },
 };
 
@@ -73,9 +74,13 @@ enum Action {
 #[derive(Clone)]
 struct PartRow {
     part: Part,
+    /// The newest revision; the part actions (revise, release) work on it.
     latest: Option<Revision>,
+    /// The revision the chosen configuration uses (latest, latest released or a baseline); the
+    /// structure, BOM, details and viewer show this one. `None` when the configuration has none.
+    shown: Option<Revision>,
     lock: Option<PathBuf>,
-    /// Parts list of the latest revision.
+    /// Parts list of the shown revision.
     bom: Vec<BomEntry>,
 }
 
@@ -200,6 +205,8 @@ pub struct EdmApp {
     /// Show the part list in number order instead of as a product structure.
     flat_list: bool,
     configuration: String,
+    /// The configuration `parts` was read with; a different `configuration` triggers a reload.
+    shown_configuration: String,
     baselines: Vec<String>,
     image_path: Option<PathBuf>,
     image: Option<egui::TextureHandle>,
@@ -249,6 +256,7 @@ impl EdmApp {
             workspace_parts: BTreeSet::new(),
             flat_list: false,
             configuration: "latest".to_owned(),
+            shown_configuration: "latest".to_owned(),
             baselines: Vec::new(),
             image_path: None,
             image: None,
@@ -320,21 +328,25 @@ impl EdmApp {
     fn reload(&mut self) {
         self.image_path = None;
         self.image = None;
+        self.shown_configuration = self.configuration.clone();
         let Some(project) = &self.project else {
             return;
         };
+        let configuration = self.configuration.as_str();
         let rows = project.list_parts().map(|parts| {
             parts
                 .into_iter()
                 .map(|part| {
                     let latest = project.latest_revision(&part.number).ok();
-                    let bom = latest
+                    let shown = select_revision(project, &part.number, configuration).ok();
+                    let bom = shown
                         .as_ref()
                         .and_then(|revision| project.effective_bom(&part.number, revision).ok())
                         .unwrap_or_default();
                     PartRow {
                         lock: project.lock_owner(&part.number).ok().flatten(),
                         latest,
+                        shown,
                         bom,
                         part,
                     }
@@ -467,7 +479,7 @@ impl EdmApp {
         };
         let lines = bom_lines(top, &self.parts);
         let number = top.part.number.clone();
-        let revision = top.latest.as_ref().map_or(String::new(), |r| format!("_{}", r.id));
+        let revision = top.shown.as_ref().map_or(String::new(), |r| format!("_{}", r.id));
         let file_name = format!("{}{revision}_bom.csv", top.part.file_stem);
         let Some(path) = rfd::FileDialog::new()
             .set_title(format!("Export the BOM of {number} as CSV"))
@@ -674,8 +686,12 @@ impl EdmApp {
                 let (Some(project), Some(number)) = (&self.project, number) else {
                     return;
                 };
-                self.message = match project.revise(&number, "Started from GUI") {
-                    Ok(revision) => format!("Started {number} {}", revision.id),
+                self.message = match project.revise_with_parents(&number, "Started from GUI") {
+                    Ok((revision, parents)) => format!(
+                        "Started {number} {}{}",
+                        revision.id,
+                        parent_updates_text(&parents)
+                    ),
                     Err(error) => format!("Could not revise: {error:#}"),
                 };
                 self.reload();
@@ -748,18 +764,20 @@ impl EdmApp {
                 let Some(project) = &self.project else {
                     return;
                 };
-                self.message = match checkin(project, &workspace) {
-                    Ok(revisions) if revisions.is_empty() => {
+                self.message = match checkin_report(project, &workspace) {
+                    Ok(report) if report.revisions.is_empty() => {
                         "Nothing to check in; the workspace is unchanged".to_owned()
                     }
-                    Ok(revisions) => format!(
-                        "Checked in {} revision(s): {}",
-                        revisions.len(),
-                        revisions
+                    Ok(report) => format!(
+                        "Checked in {} revision(s): {}{}",
+                        report.revisions.len(),
+                        report
+                            .revisions
                             .iter()
-                            .map(|revision| revision.id.as_str())
+                            .map(|(number, revision)| format!("{number} {}", revision.id))
                             .collect::<Vec<_>>()
-                            .join(", ")
+                            .join(", "),
+                        parent_updates_text(&report.parents)
                     ),
                     Err(error) => format!("Check-in failed: {error:#}"),
                 };
@@ -1045,7 +1063,7 @@ impl EdmApp {
                 ui.selectable_value(&mut self.flat_list, true, "List")
                     .on_hover_text("All parts and assemblies in number order");
                 ui.selectable_value(&mut self.flat_list, false, "Structure").on_hover_text(
-                    "Assemblies with their sub-assemblies and parts, from the latest revision of each assembly",
+                    "Assemblies with their sub-assemblies and parts, in the revisions of the configuration chosen on the Workspace tab",
                 );
             });
         });
@@ -1121,10 +1139,22 @@ impl EdmApp {
             }
         });
         ui.separator();
-        let Some(revision) = row.latest else {
-            ui.label("No revision yet — check in the workspace to create A.1");
+        let Some(revision) = row.shown else {
+            if row.latest.is_some() {
+                ui.label(format!(
+                    "No revision in the configuration \"{}\"; choose Latest on the Workspace tab to see it",
+                    configuration_label(&self.configuration)
+                ));
+            } else {
+                ui.label("No revision yet — check in the workspace to create A.1");
+            }
             return;
         };
+        let latest_note = row
+            .latest
+            .as_ref()
+            .filter(|latest| latest.id != revision.id)
+            .map(|latest| format!("{} ({:?})", latest.id, latest.state));
         let Some(project) = self.project.clone() else {
             return;
         };
@@ -1140,7 +1170,16 @@ impl EdmApp {
                         ("Type", kind.to_owned()),
                         ("Description", part.description.clone()),
                         ("Workspace file", format!("{}.sc", part.file_stem)),
-                        ("Latest revision", format!("{} ({:?})", revision.id, revision.state)),
+                        (
+                            "Revision",
+                            format!(
+                                "{} ({:?}), {}",
+                                revision.id,
+                                revision.state,
+                                configuration_label(&self.configuration)
+                            ),
+                        ),
+                        ("Latest revision", latest_note.clone().unwrap_or_else(|| "the same".to_owned())),
                         ("Created", revision.created.clone()),
                         ("Comment", revision.comment.clone()),
                         (
@@ -2002,6 +2041,9 @@ impl EdmApp {
 
 impl eframe::App for EdmApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.configuration != self.shown_configuration {
+            self.reload();
+        }
         let mut actions = Vec::new();
         egui::TopBottomPanel::top("ribbon").show(context, |ui| {
             ui.add_space(2.0);
@@ -2064,6 +2106,26 @@ fn remember_workspace(project: &Path, workspace: &Path) {
         let _ = std::fs::create_dir_all(parent);
         let _ = std::fs::write(&file, content);
     }
+}
+
+/// ". Assemblies updated: TEL-0008 A.2 → B.1, …" for the status line; empty when nothing happened.
+fn parent_updates_text(parents: &[ParentUpdate]) -> String {
+    let updated: Vec<String> = parents
+        .iter()
+        .filter_map(|parent| {
+            let revision = parent.revision.as_ref()?;
+            Some(format!("{} {} → {revision}", parent.number, parent.from))
+        })
+        .collect();
+    let problems: Vec<&str> = parents.iter().filter_map(|parent| parent.problem.as_deref()).collect();
+    let mut text = String::new();
+    if !updated.is_empty() {
+        text.push_str(&format!(". Assemblies updated: {}", updated.join(", ")));
+    }
+    if !problems.is_empty() {
+        text.push_str(&format!(". Not updated: {}", problems.join("; ")));
+    }
+    text
 }
 
 fn configuration_label(configuration: &str) -> String {
@@ -2177,10 +2239,10 @@ fn bom_line(number: &str, row: Option<&PartRow>, level: usize, qty: u32, total: 
         name: row.map_or("(not in project)".to_owned(), |row| row.part.name.clone()),
         kind: row.map_or("", |row| kind_label(&row.part.kind)),
         revision: row
-            .and_then(|row| row.latest.as_ref())
+            .and_then(|row| row.shown.as_ref())
             .map_or(String::new(), |revision| revision.id.clone()),
         state: row
-            .and_then(|row| row.latest.as_ref())
+            .and_then(|row| row.shown.as_ref())
             .map_or(String::new(), |revision| format!("{:?}", revision.state)),
         qty,
         total,
@@ -2312,17 +2374,31 @@ fn part_row(
         PartKind::Assembly => Icon::Assembly,
     };
     ui.add(icon.image(16.0));
-    let revision = row
-        .latest
-        .as_ref()
-        .map_or(String::new(), |revision| format!("  {}", revision.id));
+    let revision = match (&row.shown, &row.latest) {
+        (Some(revision), _) => format!("  {}", revision.id),
+        (None, Some(_)) => "  —".to_owned(),
+        (None, None) => String::new(),
+    };
     let quantity = qty
         .filter(|qty| *qty > 1)
         .map_or(String::new(), |qty| format!("  ×{qty}"));
-    let response = ui.selectable_label(
-        view.selected == Some(row.part.number.as_str()),
-        format!("{}  {}{revision}{quantity}", row.part.number, row.part.name),
-    );
+    let mut text = egui::RichText::new(format!(
+        "{}  {}{revision}{quantity}",
+        row.part.number, row.part.name
+    ));
+    if row.shown.is_none() {
+        text = text.weak();
+    }
+    let response = ui.selectable_label(view.selected == Some(row.part.number.as_str()), text);
+    let response = if row.shown.is_none() && row.latest.is_some() {
+        response.on_hover_text("Not in the chosen configuration")
+    } else {
+        response
+    };
+    if let Some(shown) = row.shown.as_ref().filter(|r| r.state == RevisionState::Released) {
+        ui.add(Icon::Released.image(14.0))
+            .on_hover_text(format!("{} is released", shown.id));
+    }
     if let Some(lock) = &row.lock {
         ui.add(Icon::Locked.image(14.0))
             .on_hover_text(format!("Checked out to {}", lock.display()));
@@ -2375,6 +2451,7 @@ mod tests {
                 description: String::new(),
             },
             latest: None,
+            shown: None,
             lock: None,
             bom: bom
                 .iter()
