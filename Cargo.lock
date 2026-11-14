@@ -2757,6 +2757,7 @@ dependencies = [
  "clap",
  "eframe",
  "egui_extras",
+ "flate2",
  "image",
  "quick-xml 0.37.5",
  "rfd",

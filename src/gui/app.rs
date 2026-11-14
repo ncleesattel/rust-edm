@@ -8,8 +8,10 @@ use std::{
 use anyhow::{Context, Result};
 use eframe::egui;
 use rust_edm::core::{
-    BomEntry, ParentUpdate, Part, PartKind, Project, ProjectConfig, ReleaseItem, Revision,
-    RevisionState,
+    BomEntry, ParentUpdate, Part, PartKind, Project, ProjectConfig, ReleaseItem, ReleaseOutcome,
+    Revision, RevisionState,
+    history::local_time,
+    release::{self, SignatureCheck, VerifyReport},
     solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
     step_import::{ImportOptions, ImportReport, import_step, read_structure},
     stepfile::StepStructure,
@@ -70,6 +72,9 @@ enum Action {
     Show3d,
     ResetView,
     ExportBomCsv,
+    ReleaseForm,
+    Verify,
+    ProjectSettings,
 }
 
 #[derive(Clone)]
@@ -131,6 +136,17 @@ struct Enabled {
     in_workspace: bool,
     /// The selected part has a parts list.
     bom: bool,
+    /// The revision shown for the selected part is released.
+    released: bool,
+}
+
+/// Project settings that matter for releases: the recorded user name and the signing key.
+struct SettingsDialog {
+    user: String,
+    gpg_key: String,
+    /// `(fingerprint, user id)` of the secret keys gpg knows, or why they couldn't be listed.
+    keys: Result<Vec<(String, String)>, String>,
+    error: Option<String>,
 }
 
 /// Messages from the thread that runs a STEP import.
@@ -240,6 +256,8 @@ pub struct EdmApp {
     release: Option<ReleaseDialog>,
     step_import: Option<StepImportDialog>,
     status_rows: Option<Vec<(String, bool)>>,
+    settings: Option<SettingsDialog>,
+    verify_report: Option<VerifyReport>,
 }
 
 impl EdmApp {
@@ -290,6 +308,8 @@ impl EdmApp {
             release: None,
             step_import: None,
             status_rows: None,
+            settings: None,
+            verify_report: None,
         };
         if let Some(path) = app.project_path.clone() {
             app.load_project(path);
@@ -459,6 +479,7 @@ impl EdmApp {
                     number_digits: self.new_project_digits,
                     solidcraft_cli: self.new_project_solidcraft.trim().to_owned(),
                     solidcraft_app: self.new_project_app.trim().to_owned(),
+                    ..ProjectConfig::default()
                 };
                 Project::initialize(&target, config)?;
                 Ok(target)
@@ -518,6 +539,10 @@ impl EdmApp {
             enabled.in_workspace =
                 self.workspace.is_some() && self.workspace_parts.contains(&row.part.number);
             enabled.bom = !row.bom.is_empty();
+            enabled.released = row
+                .shown
+                .as_ref()
+                .is_some_and(|revision| revision.state == RevisionState::Released);
             if let Some(latest) = &row.latest {
                 enabled.in_work = latest.state == RevisionState::InWork && row.lock.is_none();
                 enabled.revisable = latest.state != RevisionState::InWork && row.lock.is_none();
@@ -760,11 +785,38 @@ impl EdmApp {
                         return;
                     }
                 }
-                self.message = match project.release(&number, &revision.id) {
-                    Ok(revision) => format!("Released {number} {}", revision.id),
+                self.message = match project.release_tree(&number, &revision.id, false) {
+                    Ok(outcome) => release_text(&outcome),
                     Err(error) => format!("Could not release: {error:#}"),
                 };
                 self.reload();
+            }
+            Action::ReleaseForm => self.open_release_form(),
+            Action::Verify => {
+                let (Some(project), Some(row)) = (&self.project, self.selected_row()) else {
+                    return;
+                };
+                let Some(revision) = &row.shown else {
+                    return;
+                };
+                match release::verify_release(project, &row.part.number, &revision.id) {
+                    Ok(report) => {
+                        self.message = report.summary();
+                        self.verify_report = Some(report);
+                    }
+                    Err(error) => self.message = format!("Could not verify: {error:#}"),
+                }
+            }
+            Action::ProjectSettings => {
+                let Some(project) = &self.project else {
+                    return;
+                };
+                self.settings = Some(SettingsDialog {
+                    user: project.config.user.clone(),
+                    gpg_key: project.config.gpg_key.clone(),
+                    keys: release::secret_keys().map_err(|error| format!("{error:#}")),
+                    error: None,
+                });
             }
             Action::ChooseWorkspace => self.choose_workspace(),
             Action::CheckOut => {
@@ -955,6 +1007,12 @@ impl EdmApp {
                         Action::SaveBaseline,
                     );
                 });
+                ribbon::group(ui, "Settings", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::Settings, "Settings", on.project, "Your name for the history and release forms, and the GPG key that signs releases"),
+                        Action::ProjectSettings,
+                    );
+                });
             }
             RibbonTab::Part => {
                 ribbon::group(ui, "Create", |ui| {
@@ -1088,6 +1146,16 @@ impl EdmApp {
                     push(
                         ribbon::large_button(ui, Icon::ExportCsv, "Export BOM", on.bom, "Save the indented multi-level BOM of the selected assembly as a CSV file"),
                         Action::ExportBomCsv,
+                    );
+                });
+                ribbon::group(ui, "Release", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::ReleaseForm, "Release form", on.released, "Open the PDF release form of the shown released revision (it is created if missing)"),
+                        Action::ReleaseForm,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Verify, "Verify", on.released, "Check the files of the released tree against the release manifest and its GPG signature"),
+                        Action::Verify,
                     );
                 });
             }
@@ -1257,17 +1325,54 @@ impl EdmApp {
                 });
             }
             Tab::History => {
-                if let Ok(revisions) = project.revisions(&part.number) {
-                    egui::Grid::new("history").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
-                        for item in revisions.into_iter().rev() {
-                            ui.label(egui::RichText::new(&item.id).strong());
-                            ui.label(format!("{:?}", item.state));
-                            ui.label(&item.created);
-                            ui.label(&item.comment);
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Revisions").strong());
+                    if let Ok(revisions) = project.revisions(&part.number) {
+                        egui::Grid::new("history").num_columns(4).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                            for item in revisions.into_iter().rev() {
+                                ui.label(egui::RichText::new(&item.id).strong());
+                                ui.label(format!("{:?}", item.state));
+                                ui.label(local_time(&item.created));
+                                ui.label(&item.comment);
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("History log").strong());
+                    let events = project.history(&part.number).unwrap_or_default();
+                    if events.is_empty() {
+                        ui.label(egui::RichText::new("No events recorded yet (parts made by older versions start logging now)").weak());
+                    }
+                    egui::Grid::new("history-log").num_columns(5).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                        for heading in ["Time", "User", "Action", "Rev", "Details"] {
+                            ui.label(egui::RichText::new(heading).strong());
+                        }
+                        ui.end_row();
+                        for event in events.iter().rev() {
+                            ui.label(local_time(&event.time));
+                            ui.label(&event.user);
+                            ui.label(event.action.label());
+                            ui.label(&event.revision);
+                            let mut details = event.comment.clone();
+                            if !event.workspace.is_empty() {
+                                details = format!("{details} [{}]", event.workspace).trim().to_owned();
+                            }
+                            let response = ui.label(details);
+                            if !event.files.is_empty() {
+                                response.on_hover_text(
+                                    event
+                                        .files
+                                        .iter()
+                                        .map(|file| format!("{}  {}", file.name, file.sha256))
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                );
+                            }
                             ui.end_row();
                         }
                     });
-                }
+                });
             }
             Tab::Bom => {
                 let lines = self
@@ -1363,6 +1468,171 @@ impl EdmApp {
         self.removal_dialog(context);
         self.release_dialog(context);
         self.status_window(context);
+        self.settings_dialog(context);
+        self.verify_window(context);
+    }
+
+    /// Opens the release form of the shown released revision, writing it first when missing
+    /// (revisions released before release forms existed).
+    fn open_release_form(&mut self) {
+        let (Some(project), Some(row)) = (&self.project, self.selected_row()) else {
+            return;
+        };
+        let Some(revision) = row.shown.as_ref().filter(|r| r.state == RevisionState::Released) else {
+            self.message = "Only released revisions have a release form".to_owned();
+            return;
+        };
+        let number = row.part.number.clone();
+        let form = project.revision_dir(&number, &revision.id).join(release::FORM_FILE);
+        let mut note = String::new();
+        if !form.is_file() {
+            match release::write_release_record(project, &number, &revision.id) {
+                Ok(record) => {
+                    note = format!(" (created now; {})", record.signing.describe());
+                }
+                Err(error) => {
+                    self.message = format!("Could not write the release form: {error:#}");
+                    return;
+                }
+            }
+        }
+        self.message = match open_with_default(&form) {
+            Ok(()) => format!("Opened {}{note}", form.display()),
+            Err(error) => format!("Could not open {}: {error:#}", form.display()),
+        };
+    }
+
+    fn settings_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.settings.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        let login = rust_edm::core::history::current_user("");
+        egui::Window::new("Project settings")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(context, |ui| {
+                egui::Grid::new("settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Your name");
+                    ui.add(egui::TextEdit::singleline(&mut dialog.user).hint_text(&login).desired_width(320.0))
+                        .on_hover_text("Recorded in the history log and as 'released by' on release forms; your login name when empty");
+                    ui.end_row();
+                    ui.label("GPG signing key");
+                    ui.vertical(|ui| {
+                        let selected = if dialog.gpg_key.is_empty() {
+                            "None (unsigned release forms)".to_owned()
+                        } else {
+                            dialog.gpg_key.clone()
+                        };
+                        egui::ComboBox::from_id_salt("gpg-key")
+                            .width(320.0)
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut dialog.gpg_key, String::new(), "None (unsigned release forms)");
+                                if let Ok(keys) = &dialog.keys {
+                                    for (fingerprint, uid) in keys {
+                                        ui.selectable_value(&mut dialog.gpg_key, fingerprint.clone(), format!("{uid}  {fingerprint}"));
+                                    }
+                                }
+                            });
+                        match &dialog.keys {
+                            Ok(keys) if keys.is_empty() => {
+                                ui.label(egui::RichText::new("gpg has no secret keys; create one with gpg --full-generate-key").small().weak());
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                ui.label(egui::RichText::new(format!("Could not list GPG keys: {error}")).small().weak());
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("With a key, every release signs its release manifest; gpg asks for your passphrase in its usual window. Without a key the release form is unsigned.").small());
+                if let Some(error) = &dialog.error {
+                    ui.label(egui::RichText::new(error).color(egui::Color32::from_rgb(198, 40, 40)));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !save {
+            self.settings = Some(dialog);
+            return;
+        }
+        let Some(project) = &mut self.project else {
+            return;
+        };
+        let mut config = project.config.clone();
+        config.user = dialog.user.trim().to_owned();
+        config.gpg_key = dialog.gpg_key.trim().to_owned();
+        match project.save_config(config) {
+            Ok(()) => self.message = format!("Saved the project settings; recording changes as {}", project.user()),
+            Err(error) => {
+                dialog.error = Some(format!("{error:#}"));
+                self.settings = Some(dialog);
+            }
+        }
+    }
+
+    fn verify_window(&mut self, context: &egui::Context) {
+        let Some(report) = &self.verify_report else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        let good = egui::Color32::from_rgb(46, 125, 50);
+        let bad = egui::Color32::from_rgb(198, 40, 40);
+        egui::Window::new(format!("Verify {} {}", report.number, report.revision))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(560.0)
+            .show(context, |ui| {
+                if report.problems.is_empty() {
+                    ui.label(egui::RichText::new(format!(
+                        "All {} files of {} revisions match the release manifest.",
+                        report.files, report.items
+                    )).color(good));
+                } else {
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for problem in &report.problems {
+                            ui.label(egui::RichText::new(problem).color(bad));
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                match &report.signature {
+                    SignatureCheck::NotSigned => {
+                        ui.label("The release manifest is not signed.");
+                    }
+                    SignatureCheck::Good { fingerprint, signer } => {
+                        ui.label(egui::RichText::new(format!("Good signature by {signer}")).color(good));
+                        ui.label(egui::RichText::new(fingerprint).monospace().small());
+                    }
+                    SignatureCheck::Bad(problem) => {
+                        ui.label(egui::RichText::new(format!("Bad signature: {problem}")).color(bad));
+                    }
+                }
+                ui.add_space(6.0);
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        if !open || close {
+            self.verify_report = None;
+        }
     }
 
     fn release_dialog(&mut self, context: &egui::Context) {
@@ -1445,16 +1715,9 @@ impl EdmApp {
         let Some(project) = &self.project else {
             return;
         };
-        match project.release_with_children(&dialog.number, &dialog.revision) {
-            Ok(released) => {
-                self.message = format!(
-                    "Released {}",
-                    released
-                        .iter()
-                        .map(|(number, revision)| format!("{number} {}", revision.id))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+        match project.release_tree(&dialog.number, &dialog.revision, true) {
+            Ok(outcome) => {
+                self.message = release_text(&outcome);
                 self.reload();
             }
             Err(error) => {
@@ -2143,6 +2406,24 @@ fn remember_workspace(project: &Path, workspace: &Path) {
     if let (Some(parent), Ok(content)) = (file.parent(), toml::to_string_pretty(&workspaces)) {
         let _ = std::fs::create_dir_all(parent);
         let _ = std::fs::write(&file, content);
+    }
+}
+
+/// "Released TEL-0001 A.1, TEL-0002 A.1. Release form: …, not signed" for the status line.
+fn release_text(outcome: &ReleaseOutcome) -> String {
+    let released = outcome
+        .released
+        .iter()
+        .map(|(number, revision)| format!("{number} {}", revision.id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match &outcome.record {
+        Ok(record) => format!(
+            "Released {released}. Release form {} written; {}",
+            record.form.display(),
+            record.signing.describe()
+        ),
+        Err(error) => format!("Released {released}, but the release form could not be written: {error}"),
     }
 }
 

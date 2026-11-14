@@ -9,6 +9,12 @@ pub struct ProjectConfig {
     pub solidcraft_cli: String,
     #[serde(default)]
     pub solidcraft_app: String,
+    /// Name recorded in the history log and on release forms; the login name when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    /// GPG key (fingerprint or id) that signs release manifests; unsigned when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gpg_key: String,
 }
 
 impl Default for ProjectConfig {
@@ -19,6 +25,8 @@ impl Default for ProjectConfig {
             number_digits: 4,
             solidcraft_cli: "solidcraft-cli".to_owned(),
             solidcraft_app: String::new(),
+            user: String::new(),
+            gpg_key: String::new(),
         }
     }
 }

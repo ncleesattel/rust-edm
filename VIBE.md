@@ -231,6 +231,17 @@ All types are `serde`-serializable and stored as TOML.
 
 ---
 
+### 5.9 History Log, Release Forms, Signing (`history.rs`, `release.rs`, `pdf.rs`)
+
+- **History log**: `parts/<number>/history.toml` (`[[event]]` with time, user, action, revision, workspace, comment, file checksums). Written by `Project::log_event` (never fails the action) from `create_part`, `add_files`, `store_iteration` (check-in / created from workspace), `revise`, `update_parents` (action `updated`), `release_one`, `lock_workspace` (checked out) and `unlock_workspace` (lock released). User = `ProjectConfig::user`, else `$USER`. Parts from older versions simply have no log.
+- **Release record**: every release goes through `Project::release_tree(number, rev, with_children)` (`release`/`release_with_children` are wrappers). After releasing, `release::write_release_record` writes into the *requested* revision's folder only (one record per released tree):
+  - `release-manifest.toml`: every revision of the tree (via `bom_revisions`, de-duplicated) with files+SHA-256, children with revisions/qty, released by/at (from the history log);
+  - `release-manifest.toml.asc`: `gpg --armor --detach-sign --local-user <gpg_key>` when `ProjectConfig::gpg_key` is set (passphrase via gpg's pinentry; `EDM_GPG` overrides the program). Signing failure is a warning: the release stands, the form says "Not signed: signing failed";
+  - `release-form.pdf`: own minimal PDF writer (`pdf.rs`: Helvetica/Courier, WinAnsi so umlauts work, flate-compressed RGBA images, no extra crates). Header + ISO picture, signature box with the manifest SHA-256, indented structure, then per revision: revision history, history log, files, "Uses".
+  - The revision folder is made writable only while writing and read-only afterwards. A record failure never undoes a release (`ReleaseOutcome::record` is `Err(String)`).
+- **Verify**: `release::verify_release` compares every listed file against the manifest, reports extra/missing files and non-released revisions, and checks the signature with `gpg --status-fd 1 --verify` (GOODSIG/VALIDSIG/BADSIG/NO_PUBKEY…).
+- GUI: Project tab → Settings (user, GPG key picked from `gpg --list-secret-keys`); View tab → Release form (opens, creates it for revisions released before this feature) and Verify; History tab shows the log. CLI: `settings`, `gpg-keys`, `history`, `release-form`, `verify` (exit 2 on problems), `create --user --gpg-key`.
+
 ## 6. SolidCraft Integration (`src/core/scfile.rs`, `src/core/solidcraft.rs`)
 
 ### 6.1 Reading `.sc` Files

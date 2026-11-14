@@ -5,6 +5,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rust_edm::core::{
     ParentUpdate, PartKind, Project, ProjectConfig,
     demo::create_telescope_demo,
+    history::local_time,
+    release,
     solidcraft::{detect_app, generate_previews, open_in_app, resolve_app},
     step_import::{ImportOptions, import_step, read_structure},
     workspace::{
@@ -41,6 +43,41 @@ enum Command {
         /// SolidCraft desktop application; found through its .desktop entry when omitted
         #[arg(long)]
         solidcraft_app: Option<String>,
+        /// Name recorded in the history and on release forms (default: your login name)
+        #[arg(long, default_value = "")]
+        user: String,
+        /// GPG key (fingerprint) that signs release manifests; unsigned when omitted
+        #[arg(long, default_value = "")]
+        gpg_key: String,
+    },
+    /// Show or change project settings; an empty value clears a setting
+    Settings {
+        project: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        gpg_key: Option<String>,
+    },
+    /// List the GPG secret keys that can sign release manifests
+    GpgKeys,
+    /// Show the history log of a part
+    History {
+        project: PathBuf,
+        number: String,
+    },
+    /// Write (or rewrite) the release form, manifest and signature of a released revision
+    ReleaseForm {
+        project: PathBuf,
+        number: String,
+        revision: String,
+    },
+    /// Check a released revision's tree against its release manifest and signature
+    Verify {
+        project: PathBuf,
+        number: String,
+        revision: String,
     },
     New {
         project: PathBuf,
@@ -184,6 +221,17 @@ enum Command {
     },
 }
 
+fn print_release_record(record: &std::result::Result<release::ReleaseRecord, String>) {
+    match record {
+        Ok(record) => {
+            println!("Release form: {}", record.form.display());
+            println!("Manifest:     {}", record.manifest.display());
+            println!("Signature:    {}", record.signing.describe());
+        }
+        Err(error) => eprintln!("warning: no release form was written: {error}"),
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Kind {
     Part,
@@ -206,6 +254,8 @@ fn run() -> Result<()> {
             digits,
             solidcraft,
             solidcraft_app,
+            user,
+            gpg_key,
         } => {
             let config = ProjectConfig {
                 name,
@@ -213,9 +263,91 @@ fn run() -> Result<()> {
                 number_digits: digits,
                 solidcraft_cli: solidcraft,
                 solidcraft_app: solidcraft_app.or_else(detect_app).unwrap_or_default(),
+                user,
+                gpg_key,
             };
             Project::initialize(&project, config)?;
             println!("Initialized project at {}", project.display());
+        }
+        Command::Settings {
+            project,
+            name,
+            user,
+            gpg_key,
+        } => {
+            let mut project = Project::open(project)?;
+            let mut config = project.config.clone();
+            let changed = name.is_some() || user.is_some() || gpg_key.is_some();
+            if let Some(name) = name {
+                config.name = name;
+            }
+            if let Some(user) = user {
+                config.user = user.trim().to_owned();
+            }
+            if let Some(key) = gpg_key {
+                config.gpg_key = key.trim().to_owned();
+            }
+            if changed {
+                project.save_config(config)?;
+            }
+            let config = &project.config;
+            println!("name      {}", config.name);
+            println!("prefix    {} ({} digits)", config.number_prefix, config.number_digits);
+            println!("user      {} (recorded as {})", config.user, project.user());
+            println!(
+                "gpg_key   {}",
+                if config.gpg_key.is_empty() { "(none: releases are unsigned)" } else { &config.gpg_key }
+            );
+        }
+        Command::GpgKeys => {
+            let keys = release::secret_keys()?;
+            if keys.is_empty() {
+                println!("No GPG secret keys found (create one with: gpg --full-generate-key)");
+            }
+            for (fingerprint, uid) in keys {
+                println!("{fingerprint}  {uid}");
+            }
+        }
+        Command::History { project, number } => {
+            let project = Project::open(project)?;
+            for event in project.history(&number)? {
+                let workspace = if event.workspace.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", event.workspace)
+                };
+                println!(
+                    "{}  {:<12} {:<14} {:<5} {}{workspace}",
+                    local_time(&event.time),
+                    event.user,
+                    event.action.label(),
+                    event.revision,
+                    event.comment
+                );
+            }
+        }
+        Command::ReleaseForm {
+            project,
+            number,
+            revision,
+        } => {
+            let project = Project::open(project)?;
+            let record = release::write_release_record(&project, &number, &revision)?;
+            print_release_record(&Ok(record));
+        }
+        Command::Verify {
+            project,
+            number,
+            revision,
+        } => {
+            let report = release::verify_release(&Project::open(project)?, &number, &revision)?;
+            for problem in &report.problems {
+                println!("  problem: {problem}");
+            }
+            println!("{}", report.summary());
+            if !report.ok() {
+                process::exit(2);
+            }
         }
         Command::New {
             project,
@@ -292,9 +424,11 @@ fn run() -> Result<()> {
         } => {
             let project = Project::open(project)?;
             if with_children {
-                for (number, revision) in project.release_with_children(&number, &revision)? {
+                let outcome = project.release_tree(&number, &revision, true)?;
+                for (number, revision) in &outcome.released {
                     println!("Released {} {}", number, revision.id);
                 }
+                print_release_record(&outcome.record);
             } else {
                 let unreleased = project.unreleased_children(&number, &revision)?;
                 if !unreleased.is_empty() {
@@ -304,8 +438,9 @@ fn run() -> Result<()> {
                     }
                     anyhow::bail!("release them first, or use --with-children to release them all");
                 }
-                let revision = project.release(&number, &revision)?;
-                println!("Released {} {}", number, revision.id);
+                let outcome = project.release_tree(&number, &revision, false)?;
+                println!("Released {} {}", number, revision);
+                print_release_record(&outcome.record);
             }
         }
         Command::List { project, config } => {

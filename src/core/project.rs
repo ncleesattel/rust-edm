@@ -10,6 +10,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::history::{self, HistoryAction, HistoryEvent};
 use super::model::{Part, PartKind, ProjectConfig, Revision, RevisionFile, RevisionState};
 
 /// A revision below an assembly that is not released yet (see [`Project::unreleased_children`]).
@@ -34,6 +35,15 @@ impl ReleaseItem {
             None
         }
     }
+}
+
+/// What [`Project::release_tree`] released, and the release record it wrote (or why not).
+#[derive(Clone, Debug)]
+pub struct ReleaseOutcome {
+    /// `(number, revision)`, children before the assemblies that use them; the requested
+    /// revision last.
+    pub released: Vec<(String, Revision)>,
+    pub record: std::result::Result<super::release::ReleaseRecord, String>,
 }
 
 /// An assembly that [`Project::update_parents`] brought up to date (or could not).
@@ -115,6 +125,20 @@ impl Project {
         Ok(Self { root, config })
     }
 
+    /// Replaces the project settings (e.g. the user name or GPG key) and writes them to
+    /// `edm-project.toml` (or the legacy `edm-vault.toml` of older projects).
+    pub fn save_config(&mut self, config: ProjectConfig) -> Result<()> {
+        ensure!(!config.name.trim().is_empty(), "project name cannot be empty");
+        let path = if !self.root.join(CONFIG_FILE).exists() && self.root.join(LEGACY_CONFIG_FILE).exists() {
+            self.root.join(LEGACY_CONFIG_FILE)
+        } else {
+            self.root.join(CONFIG_FILE)
+        };
+        write_toml(&path, &config)?;
+        self.config = config;
+        Ok(())
+    }
+
     pub fn is_project(root: impl AsRef<Path>) -> bool {
         let root = root.as_ref();
         root.join(CONFIG_FILE).exists() || root.join(LEGACY_CONFIG_FILE).exists()
@@ -174,6 +198,14 @@ impl Project {
             bom,
         };
         write_toml(&rev_dir.join("rev.toml"), &revision)?;
+        self.log_event(
+            &number,
+            HistoryAction::Created,
+            &revision.id,
+            "",
+            &revision.comment,
+            &revision.files,
+        );
         Ok(part)
     }
 
@@ -212,6 +244,42 @@ impl Project {
     pub fn part(&self, number: &str) -> Result<Part> {
         self.check_number(number)?;
         read_toml(&self.part_dir(number).join("part.toml"))
+    }
+
+    /// The name recorded in the history log and on release forms.
+    pub fn user(&self) -> String {
+        history::current_user(&self.config.user)
+    }
+
+    /// The history log of a part, oldest first (empty for parts made by older versions).
+    pub fn history(&self, number: &str) -> Result<Vec<HistoryEvent>> {
+        self.check_number(number)?;
+        history::read_history(&self.part_dir(number))
+    }
+
+    /// Appends to a part's history log. A log that can't be written is reported, but never
+    /// makes the action itself fail.
+    pub(crate) fn log_event(
+        &self,
+        number: &str,
+        action: HistoryAction,
+        revision: &str,
+        workspace: &str,
+        comment: &str,
+        files: &[RevisionFile],
+    ) {
+        let event = HistoryEvent {
+            time: now(),
+            user: self.user(),
+            action,
+            revision: revision.to_owned(),
+            workspace: workspace.to_owned(),
+            comment: comment.to_owned(),
+            files: files.to_vec(),
+        };
+        if let Err(error) = history::append_event(&self.part_dir(number), event) {
+            eprintln!("warning: could not write the history of {number}: {error:#}");
+        }
     }
 
     pub fn revision(&self, number: &str, revision: &str) -> Result<Revision> {
@@ -312,6 +380,19 @@ impl Project {
         }
         revision.files.sort_by(|a, b| a.name.cmp(&b.name));
         write_toml(&rev_dir.join("rev.toml"), &revision)?;
+        let names: Vec<String> = sources
+            .iter()
+            .filter_map(|source| source.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        self.log_event(
+            number,
+            HistoryAction::FilesAdded,
+            &revision.id,
+            "",
+            &names.join(", "),
+            &revision.files,
+        );
         Ok(revision)
     }
 
@@ -320,6 +401,18 @@ impl Project {
         number: &str,
         sources: &[(PathBuf, String)],
         bom: Vec<super::model::BomEntry>,
+    ) -> Result<Revision> {
+        self.store_iteration(number, sources, bom, None)
+    }
+
+    /// Stores the next iteration (or `A.1`). `update` is the comment of an automatic parent
+    /// update; `None` for a check-in from a workspace.
+    fn store_iteration(
+        &self,
+        number: &str,
+        sources: &[(PathBuf, String)],
+        bom: Vec<super::model::BomEntry>,
+        update: Option<&str>,
     ) -> Result<Revision> {
         let previous = self.revisions(number)?.into_iter().last();
         let mut files = BTreeMap::new();
@@ -368,10 +461,10 @@ impl Project {
                 },
             );
         }
-        let comment = if id == "A.1" {
-            "Created from workspace"
-        } else {
-            "Checked in from workspace"
+        let (comment, action) = match update {
+            Some(comment) => (comment, HistoryAction::Updated),
+            None if id == "A.1" => ("Created from workspace", HistoryAction::Created),
+            None => ("Checked in from workspace", HistoryAction::CheckedIn),
         };
         let revision = Revision {
             id,
@@ -382,6 +475,10 @@ impl Project {
             bom,
         };
         write_toml(&destination.join("rev.toml"), &revision)?;
+        // Automatic updates are logged once their links and previews are final.
+        if update.is_none() {
+            self.log_event(number, action, &revision.id, "", comment, &revision.files);
+        }
         Ok(revision)
     }
 
@@ -423,6 +520,14 @@ impl Project {
             bom: previous.bom,
         };
         write_toml(&destination.join("rev.toml"), &revision)?;
+        self.log_event(
+            number,
+            HistoryAction::Revised,
+            &revision.id,
+            "",
+            &format!("From {}: {comment}", previous.id),
+            &revision.files,
+        );
         Ok(revision)
     }
 
@@ -519,6 +624,55 @@ impl Project {
     /// Releases a revision. An assembly can only be released when every part and sub-assembly
     /// it uses is released; use [`Project::release_with_children`] to release those as well.
     pub fn release(&self, number: &str, revision_id: &str) -> Result<Revision> {
+        let outcome = self.release_tree(number, revision_id, false)?;
+        Ok(outcome
+            .released
+            .into_iter()
+            .last()
+            .map(|(_, revision)| revision)
+            .context("nothing was released")?)
+    }
+
+    /// Releases a revision together with every unreleased revision below it, children first.
+    /// Nothing is released if any of them cannot be (checked out or obsolete).
+    pub fn release_with_children(
+        &self,
+        number: &str,
+        revision_id: &str,
+    ) -> Result<Vec<(String, Revision)>> {
+        Ok(self.release_tree(number, revision_id, true)?.released)
+    }
+
+    /// Releases a revision (with `with_children`, also every unreleased revision below it) and
+    /// then writes one release record for the whole tree into the folder of `revision_id`: the
+    /// manifest, its GPG signature when the project has a key, and the PDF form (see
+    /// [`super::release`]). A record that can't be written doesn't undo the release; the problem
+    /// is returned in [`ReleaseOutcome::record`].
+    pub fn release_tree(
+        &self,
+        number: &str,
+        revision_id: &str,
+        with_children: bool,
+    ) -> Result<ReleaseOutcome> {
+        let released = if with_children {
+            self.release_all(number, revision_id)?
+        } else {
+            vec![(number.to_owned(), self.release_alone(number, revision_id)?)]
+        };
+        let record = super::release::write_release_record(self, number, revision_id)
+            .map_err(|error| format!("{error:#}"));
+        match &record {
+            Err(error) => eprintln!("warning: could not write the release form: {error}"),
+            Ok(record) => {
+                if let Some(warning) = record.warning() {
+                    eprintln!("warning: {warning}");
+                }
+            }
+        }
+        Ok(ReleaseOutcome { released, record })
+    }
+
+    fn release_alone(&self, number: &str, revision_id: &str) -> Result<Revision> {
         self.check_releasable(number, revision_id)?;
         let unreleased = self.unreleased_children(number, revision_id)?;
         ensure!(
@@ -533,13 +687,7 @@ impl Project {
         self.release_one(number, revision_id)
     }
 
-    /// Releases a revision together with every unreleased revision below it, children first.
-    /// Nothing is released if any of them cannot be (checked out or obsolete).
-    pub fn release_with_children(
-        &self,
-        number: &str,
-        revision_id: &str,
-    ) -> Result<Vec<(String, Revision)>> {
+    fn release_all(&self, number: &str, revision_id: &str) -> Result<Vec<(String, Revision)>> {
         self.check_releasable(number, revision_id)?;
         let unreleased = self.unreleased_children(number, revision_id)?;
         let problems: Vec<String> = unreleased.iter().filter_map(ReleaseItem::problem).collect();
@@ -578,6 +726,14 @@ impl Project {
         }
         set_writable(&revision_dir.join("rev.toml"), false)?;
         set_writable(&revision_dir, false)?;
+        self.log_event(
+            number,
+            HistoryAction::Released,
+            revision_id,
+            "",
+            "",
+            &revision.files,
+        );
         Ok(revision)
     }
 
@@ -707,7 +863,9 @@ impl Project {
             );
             let created = match revision.state {
                 RevisionState::Released => self.revise(&number, &comment)?,
-                RevisionState::InWork => self.checkin_files(&number, &[], revision.bom.clone())?,
+                RevisionState::InWork => {
+                    self.store_iteration(&number, &[], revision.bom.clone(), Some(&comment))?
+                }
                 RevisionState::Obsolete => continue,
             };
             let directory = self.revision_dir(&number, &created.id);
@@ -731,6 +889,16 @@ impl Project {
                 file.sha256 = Self::hash_file(directory.join(&file.name))?;
             }
             write_toml(&directory.join("rev.toml"), &created)?;
+            if revision.state == RevisionState::InWork {
+                self.log_event(
+                    &number,
+                    HistoryAction::Updated,
+                    &created.id,
+                    "",
+                    &created.comment,
+                    &created.files,
+                );
+            }
             update.revision = Some(created.id);
             updates.push(update);
         }
@@ -768,10 +936,13 @@ impl Project {
         write_toml(
             &path,
             &WorkspaceLock {
-                workspace,
+                workspace: workspace.clone(),
                 created: now(),
             },
-        )
+        )?;
+        let revision = self.latest_revision(number).map(|revision| revision.id).unwrap_or_default();
+        self.log_event(number, HistoryAction::CheckedOut, &revision, &workspace, "", &[]);
+        Ok(())
     }
 
     /// The workspace a part is checked out to, if any.
@@ -930,6 +1101,8 @@ impl Project {
             "part {number} is locked by another workspace"
         );
         fs::remove_file(path)?;
+        let revision = self.latest_revision(number).map(|revision| revision.id).unwrap_or_default();
+        self.log_event(number, HistoryAction::LockReleased, &revision, &workspace, "", &[]);
         Ok(())
     }
 
