@@ -88,6 +88,79 @@ pub fn run_script(
     result
 }
 
+/// Has SolidCraft read the designs an assembly links to again (`component.update_links`) and
+/// saves the result over `model`. An assembly keeps its own copy of every linked part's bodies,
+/// so after its links are pointed at newer part revisions this is what makes the file, and the
+/// previews made from it, show the new geometry. The design is saved next to `model` (SolidCraft
+/// stores link paths relative to the saved file) and then renamed over it. Returns the names of
+/// the components SolidCraft could not read; they keep their old bodies.
+pub fn update_links(cli: impl AsRef<Path>, model: impl AsRef<Path>) -> Result<Vec<String>> {
+    let model = fs::canonicalize(model.as_ref())
+        .with_context(|| format!("finding {}", model.as_ref().display()))?;
+    let model = model.as_path();
+    let directory = model.parent().unwrap_or(Path::new("/"));
+    let script = model.with_extension("edm-update-links.json");
+    let saved = model.with_extension("edm-updated.sc");
+    let results = model.with_extension("edm-update-links-results.json");
+    fs::write(
+        &script,
+        serde_json::to_vec_pretty(&json!([{"command":"component.update_links"}]))?,
+    )?;
+    let result = run_in(
+        cli.as_ref(),
+        &[
+            "run",
+            path_arg(&script)?,
+            "--in",
+            path_arg(model)?,
+            "--save",
+            path_arg(&saved)?,
+            "--quiet",
+            "--results",
+            "--json-out",
+            path_arg(&results)?,
+        ],
+        directory,
+    );
+    let _ = fs::remove_file(&script);
+    let output = fs::read(&results).ok();
+    let _ = fs::remove_file(&results);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&saved);
+        return Err(error);
+    }
+    ensure!(saved.is_file(), "SolidCraft did not save {}", saved.display());
+    fs::rename(&saved, model)
+        .with_context(|| format!("replacing {} with the updated design", model.display()))?;
+    let failed = output
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map(|value| {
+            let results = match &value {
+                Value::Array(items) => items.clone(),
+                Value::Object(object) => object
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_else(|| vec![value.clone()]),
+                _ => Vec::new(),
+            };
+            results
+                .iter()
+                .filter_map(|result| result.get("failed").and_then(Value::as_array))
+                .flatten()
+                .map(|failed| {
+                    failed
+                        .get("name")
+                        .or_else(|| failed.get("component"))
+                        .map(|name| name.as_str().map_or_else(|| name.to_string(), str::to_owned))
+                        .unwrap_or_else(|| failed.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(failed)
+}
+
 fn run_in(cli: &Path, arguments: &[&str], working_directory: &Path) -> Result<()> {
     let output = Command::new(cli)
         .current_dir(working_directory)

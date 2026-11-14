@@ -718,6 +718,9 @@ impl Project {
                 let resolver = self.part_resolver()?;
                 super::scfile::rewrite_part_links(&model, &resolver, &targets)
                     .with_context(|| format!("updating the links of {number} {}", created.id))?;
+                if let Some(problem) = self.reload_linked_parts(&model) {
+                    update.problem = Some(format!("{number} {}: {problem}", created.id));
+                }
                 if let Ok(document) = super::scfile::read_sc_resolved(&model, &resolver) {
                     created.bom = document.bom;
                     created.bom.retain(|child| child.number != number);
@@ -928,6 +931,118 @@ impl Project {
         );
         fs::remove_file(path)?;
         Ok(())
+    }
+
+    /// Has SolidCraft load the current geometry of every part `model` links to (see
+    /// [`super::solidcraft::update_links`]), so the file and its previews no longer show the
+    /// bodies it copied from older part revisions. Models without links are left alone. Returns
+    /// a problem to report; the model then keeps the bodies it had.
+    pub(crate) fn reload_linked_parts(&self, model: &Path) -> Option<String> {
+        let has_links = super::scfile::read_sc(model)
+            .map(|document| !document.links.is_empty())
+            .unwrap_or(false);
+        if !has_links {
+            return None;
+        }
+        match super::solidcraft::update_links(&self.config.solidcraft_cli, model) {
+            Ok(failed) if failed.is_empty() => None,
+            Ok(failed) => {
+                let problem = format!(
+                    "SolidCraft could not reload {}; they keep their old geometry",
+                    failed.join(", ")
+                );
+                eprintln!("warning: {}: {problem}", model.display());
+                Some(problem)
+            }
+            Err(error) => {
+                let problem =
+                    format!("could not reload the linked parts with SolidCraft: {error:#}");
+                eprintln!("warning: {}: {problem}", model.display());
+                Some(problem)
+            }
+        }
+    }
+
+    /// Repairs an in-work assembly revision whose stored model still holds the geometry of older
+    /// part revisions: reloads its linked parts, makes the 3MF and PNG again and updates the
+    /// checksums. Released revisions are never changed; revise them instead.
+    pub fn refresh_assembly(&self, number: &str, revision_id: &str) -> Result<Option<String>> {
+        let mut revision = self.revision(number, revision_id)?;
+        ensure!(
+            revision.state == RevisionState::InWork,
+            "{number} {revision_id} is {:?} and can't be changed; revise it to refresh its parts",
+            revision.state
+        );
+        let directory = self.revision_dir(number, revision_id);
+        let model = revision
+            .files
+            .iter()
+            .find(|file| is_model_name(&file.name))
+            .map(|file| directory.join(&file.name))
+            .with_context(|| format!("{number} {revision_id} has no SolidCraft model"))?;
+        let problem = self.reload_linked_parts(&model);
+        self.generate_revision_previews(&directory, &mut revision.files);
+        for file in &mut revision.files {
+            file.sha256 = Self::hash_file(directory.join(&file.name))?;
+        }
+        write_toml(&directory.join("rev.toml"), &revision)?;
+        Ok(problem)
+    }
+
+    /// [`Project::refresh_assembly`] on the latest revision of `numbers` (every assembly when
+    /// empty) and of the assemblies below them, sub-assemblies first. Released revisions are
+    /// skipped. Returns `(number, revision, problem)` for every refreshed revision.
+    pub fn refresh_assemblies(
+        &self,
+        numbers: &[String],
+    ) -> Result<Vec<(String, String, Option<String>)>> {
+        let assemblies: BTreeSet<String> = self
+            .list_parts()?
+            .into_iter()
+            .filter(|part| part.kind == PartKind::Assembly)
+            .map(|part| part.number)
+            .collect();
+        let roots: Vec<String> = if numbers.is_empty() {
+            assemblies.iter().cloned().collect()
+        } else {
+            numbers.to_vec()
+        };
+        fn visit(
+            project: &Project,
+            number: &str,
+            assemblies: &BTreeSet<String>,
+            seen: &mut BTreeSet<String>,
+            order: &mut Vec<String>,
+        ) {
+            if !assemblies.contains(number) || !seen.insert(number.to_owned()) {
+                return;
+            }
+            if let Ok(revision) = project.latest_revision(number) {
+                for child in project.effective_bom(number, &revision).unwrap_or_default() {
+                    visit(project, &child.number, assemblies, seen, order);
+                }
+            }
+            order.push(number.to_owned());
+        }
+        let mut order = Vec::new();
+        let mut seen = BTreeSet::new();
+        for number in &roots {
+            ensure!(
+                assemblies.contains(number),
+                "{number} is not an assembly in this project"
+            );
+            visit(self, number, &assemblies, &mut seen, &mut order);
+        }
+        let mut refreshed = Vec::new();
+        for number in order {
+            let revision = self.latest_revision(&number)?;
+            if revision.state != RevisionState::InWork {
+                continue;
+            }
+            let problem = self.refresh_assembly(&number, &revision.id)?;
+            refreshed.push((number, revision.id, problem));
+        }
+        Ok(refreshed)
     }
 
     fn generate_revision_previews(&self, directory: &Path, files: &mut Vec<RevisionFile>) {

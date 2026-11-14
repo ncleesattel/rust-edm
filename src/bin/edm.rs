@@ -173,6 +173,12 @@ enum Command {
         #[arg(long)]
         revision: Option<String>,
     },
+    /// Reload the linked parts of in-work assembly revisions and make their previews again
+    Refresh {
+        project: PathBuf,
+        /// Assemblies to refresh (with the assemblies below them); all when none are given
+        numbers: Vec<String>,
+    },
     Demo {
         project: PathBuf,
     },
@@ -470,6 +476,19 @@ fn run() -> Result<()> {
                 baseline.parts.len()
             );
         }
+        Command::Refresh { project, numbers } => {
+            let project = Project::open(project)?;
+            let refreshed = project.refresh_assemblies(&numbers)?;
+            if refreshed.is_empty() {
+                println!("No in-work assembly revision to refresh");
+            }
+            for (number, revision, problem) in refreshed {
+                println!("Refreshed {number} {revision}");
+                if let Some(problem) = problem {
+                    eprintln!("warning: {problem}");
+                }
+            }
+        }
         Command::Preview {
             project,
             number,
@@ -503,10 +522,15 @@ fn run() -> Result<()> {
 fn print_parent_updates(parents: &[ParentUpdate]) {
     for parent in parents {
         match (&parent.revision, &parent.problem) {
-            (Some(revision), _) => println!(
-                "Updated assembly {} {}: {} -> {revision}",
-                parent.number, parent.name, parent.from
-            ),
+            (Some(revision), problem) => {
+                println!(
+                    "Updated assembly {} {}: {} -> {revision}",
+                    parent.number, parent.name, parent.from
+                );
+                if let Some(problem) = problem {
+                    eprintln!("warning: {problem}");
+                }
+            }
             (None, Some(problem)) => eprintln!("warning: not updated: {problem}"),
             (None, None) => {}
         }

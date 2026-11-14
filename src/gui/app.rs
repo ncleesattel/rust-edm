@@ -55,6 +55,7 @@ enum Action {
     AddFiles,
     Revise,
     Release,
+    UpdateParts,
     ChooseWorkspace,
     CheckOut,
     AddToWorkspace,
@@ -682,6 +683,39 @@ impl EdmApp {
                     self.reload();
                 }
             }
+            Action::UpdateParts => {
+                let (Some(project), Some(number)) = (&self.project, number) else {
+                    return;
+                };
+                self.message = match project.refresh_assemblies(std::slice::from_ref(&number)) {
+                    Ok(refreshed) if refreshed.is_empty() => {
+                        format!("{number} has no in-work assembly revision to update")
+                    }
+                    Ok(refreshed) => {
+                        let problems: Vec<String> = refreshed
+                            .iter()
+                            .filter_map(|(number, revision, problem)| {
+                                problem.as_ref().map(|problem| format!("{number} {revision}: {problem}"))
+                            })
+                            .collect();
+                        format!(
+                            "Updated the parts of {}{}",
+                            refreshed
+                                .iter()
+                                .map(|(number, revision, _)| format!("{number} {revision}"))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            if problems.is_empty() {
+                                String::new()
+                            } else {
+                                format!(". Warning: {}", problems.join("; "))
+                            }
+                        )
+                    }
+                    Err(error) => format!("Could not update the parts: {error:#}"),
+                };
+                self.reload();
+            }
             Action::Revise => {
                 let (Some(project), Some(number)) = (&self.project, number) else {
                     return;
@@ -949,6 +983,10 @@ impl EdmApp {
                     push(
                         ribbon::large_button(ui, Icon::Release, "Release", on.in_work, "Release the in-work revision; it becomes read-only"),
                         Action::Release,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Refresh, "Update parts", on.in_work, "Reload the current geometry of the parts an in-work assembly (and its in-work sub-assemblies) links to, and make its 3MF and PNG again"),
+                        Action::UpdateParts,
                     );
                 });
                 ribbon::group(ui, "Remove", |ui| {
@@ -2117,13 +2155,23 @@ fn parent_updates_text(parents: &[ParentUpdate]) -> String {
             Some(format!("{} {} → {revision}", parent.number, parent.from))
         })
         .collect();
-    let problems: Vec<&str> = parents.iter().filter_map(|parent| parent.problem.as_deref()).collect();
+    let problems = |updated: bool| -> Vec<&str> {
+        parents
+            .iter()
+            .filter(|parent| parent.revision.is_some() == updated)
+            .filter_map(|parent| parent.problem.as_deref())
+            .collect()
+    };
+    let (warnings, not_updated) = (problems(true), problems(false));
     let mut text = String::new();
     if !updated.is_empty() {
         text.push_str(&format!(". Assemblies updated: {}", updated.join(", ")));
     }
-    if !problems.is_empty() {
-        text.push_str(&format!(". Not updated: {}", problems.join("; ")));
+    if !warnings.is_empty() {
+        text.push_str(&format!(". Warning: {}", warnings.join("; ")));
+    }
+    if !not_updated.is_empty() {
+        text.push_str(&format!(". Not updated: {}", not_updated.join("; ")));
     }
     text
 }

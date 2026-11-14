@@ -362,8 +362,72 @@ fn checkout_part(
     if !visited.insert(number.to_owned()) {
         return Ok(());
     }
-    if let Some(entry) = manifest.entry(number) {
-        let revision = entry.revision.clone();
+    if let Some(index) = manifest.entries.iter().position(|entry| entry.number == number) {
+        let entry = &manifest.entries[index];
+        let known = !entry.revision.is_empty() && project.revision(number, &entry.revision).is_ok();
+        if !entry.revision.is_empty() && entry_is_unchanged(workspace, entry) {
+            // An untouched copy of a revision this project no longer has (the workspace was made
+            // for an earlier project in the same folder), or of an older revision than the one
+            // being checked out: replace it with a fresh copy of the selected revision.
+            let stale = !known
+                || (lock
+                    && select_revision(project, number, configuration)
+                        .is_ok_and(|selected| selected.id != entry.revision));
+            if stale {
+                let revision = select_revision(project, number, configuration)?;
+                if lock {
+                    project.lock_workspace(number, workspace)?;
+                }
+                let fresh = copy_revision(project, number, &revision, workspace)?;
+                for old in &manifest.entries[index].files {
+                    let path = workspace.join(&old.workspace_name);
+                    let kept = fresh
+                        .files
+                        .iter()
+                        .any(|file| file.workspace_name == old.workspace_name);
+                    if !kept && path.is_file() {
+                        set_writable(&path, true)?;
+                        fs::remove_file(&path)
+                            .with_context(|| format!("removing {}", path.display()))?;
+                    }
+                }
+                manifest.entries[index] = fresh;
+                for child in project.effective_bom(number, &revision)? {
+                    checkout_part(
+                        project,
+                        &child.number,
+                        workspace,
+                        configuration,
+                        lock,
+                        manifest,
+                        visited,
+                    )?;
+                }
+                // Not in the caller's range of new entries, so relink it here; its children are
+                // in the manifest by now.
+                let parts = link_resolver(project, manifest)?;
+                if rewrite_workspace_entry_links(&parts, manifest, index, workspace)? > 0 {
+                    if let Some(model) = manifest.entries[index]
+                        .files
+                        .iter_mut()
+                        .find(|file| is_model(&file.project_name))
+                    {
+                        model.sha256 = Project::hash_file(workspace.join(&model.workspace_name))?;
+                    }
+                }
+                return Ok(());
+            }
+        } else if !entry.revision.is_empty() && !known {
+            // Edited, but based on a revision that does not exist: keep the edits and treat them
+            // as changes to the part's latest revision, so they can be checked in.
+            let latest = project.latest_revision(number)?.id;
+            eprintln!(
+                "warning: the workspace copy of {number} was {} which is not in this project; its changes will be checked in on top of {latest}",
+                entry.revision
+            );
+            manifest.entries[index].revision = latest;
+        }
+        let revision = manifest.entries[index].revision.clone();
         if lock {
             project.lock_workspace(number, workspace)?;
         }
@@ -383,11 +447,35 @@ fn checkout_part(
         }
         return Ok(());
     }
-    let part = project.part(number)?;
     let revision = select_revision(project, number, configuration)?;
     if lock {
         project.lock_workspace(number, workspace)?;
     }
+    let entry = copy_revision(project, number, &revision, workspace)?;
+    manifest.entries.push(entry);
+    for child in project.effective_bom(number, &revision)? {
+        checkout_part(
+            project,
+            &child.number,
+            workspace,
+            configuration,
+            lock,
+            manifest,
+            visited,
+        )?;
+    }
+    Ok(())
+}
+
+/// Copies the files of a revision into the workspace under their flat names (writable) and
+/// returns the manifest entry describing them.
+fn copy_revision(
+    project: &Project,
+    number: &str,
+    revision: &Revision,
+    workspace: &Path,
+) -> Result<WorkspaceEntry> {
+    let part = project.part(number)?;
     let source_dir = project.revision_dir(number, &revision.id);
     let mut entry = WorkspaceEntry {
         number: number.to_owned(),
@@ -409,19 +497,36 @@ fn checkout_part(
             sha256: file.sha256.clone(),
         });
     }
-    manifest.entries.push(entry);
-    for child in project.effective_bom(number, &revision)? {
-        checkout_part(
-            project,
-            &child.number,
-            workspace,
-            configuration,
-            lock,
-            manifest,
-            visited,
-        )?;
+    Ok(entry)
+}
+
+/// Whether every file of a checked-in workspace entry is still exactly as it was copied.
+fn entry_is_unchanged(workspace: &Path, entry: &WorkspaceEntry) -> bool {
+    entry.files.iter().all(|file| {
+        let path = workspace.join(&file.workspace_name);
+        path.is_file() && Project::hash_file(&path).is_ok_and(|hash| hash == file.sha256)
+    })
+}
+
+/// Entries that name a revision the project doesn't have (e.g. a workspace left over from an
+/// earlier project in the same folder) are pointed at the part's latest revision, so their files
+/// are checked in on top of it. Returns the numbers that were changed.
+fn adopt_missing_revisions(project: &Project, manifest: &mut WorkspaceManifest) -> Vec<String> {
+    let mut adopted = Vec::new();
+    for entry in &mut manifest.entries {
+        if entry.revision.is_empty() || project.revision(&entry.number, &entry.revision).is_ok() {
+            continue;
+        }
+        if let Ok(latest) = project.latest_revision(&entry.number) {
+            eprintln!(
+                "warning: the workspace copy of {} was {}, which is not in this project; checking it in on top of {}",
+                entry.number, entry.revision, latest.id
+            );
+            entry.revision = latest.id;
+            adopted.push(entry.number.clone());
+        }
     }
-    Ok(())
+    adopted
 }
 
 /// Points the links of newly copied entries at the flat workspace file names.
@@ -893,9 +998,10 @@ pub fn checkin_report(project: &Project, workspace: impl AsRef<Path>) -> Result<
         manifest.project == project_root(project)?,
         "workspace belongs to a different project"
     );
+    let adopted = adopt_missing_revisions(project, &mut manifest);
     let registered = register_new_models(project, workspace, &mut manifest)?;
     let added = add_linked_parts(project, workspace, &mut manifest);
-    if registered > 0 || added.as_ref().is_ok_and(|count| *count > 0) {
+    if !adopted.is_empty() || registered > 0 || added.as_ref().is_ok_and(|count| *count > 0) {
         write_manifest(workspace, &manifest)?;
     }
     added?;
@@ -943,6 +1049,9 @@ pub fn checkin_report(project: &Project, workspace: impl AsRef<Path>) -> Result<
         let mut generated_previews = None;
         if let Some(model) = &model {
             let model_path = workspace.join(&model.workspace_name);
+            // The assembly keeps copies of its parts' bodies; take the ones in the workspace now
+            // (its parts were checked in just before it) so the stored file and previews match.
+            project.reload_linked_parts(&model_path);
             let preview_3mf = workspace.join(format!("{}_model.3mf", part.file_stem));
             let preview_png = workspace.join(format!("{}_iso.png", part.file_stem));
             match super::solidcraft::generate_previews_to(
@@ -1158,6 +1267,53 @@ mod tests {
             read_manifest(&baseline_workspace)?.entries[0].revision,
             "A.2"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_workspace_entries_are_refreshed_or_checked_in_on_top_of_latest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let source = temp.path().join("part.sc");
+        fs::write(&source, b"version one")?;
+        let part = project.create_part("Tube", PartKind::Part, "TEL-0001_tube", "", &[source])?;
+        let number = part.number.clone();
+        let work = temp.path().join("workspace");
+        add_to_workspace(&project, &number, &work, "latest")?;
+        project.release(&number, "A.1")?;
+        project.revise(&number, "next")?;
+        fs::write(project.revision_dir(&number, "B.1").join("model.sc"), b"version B")?;
+        let revision = project.revision(&number, "B.1")?;
+        project.update_revision(&number, &revision)?;
+
+        // An untouched A.1 copy is replaced by B.1 when the part is checked out.
+        checkout(&project, &number, &work, "latest")?;
+        assert_eq!(read_manifest(&work)?.entries[0].revision, "B.1");
+        assert_eq!(fs::read(work.join("TEL-0001_tube.sc"))?, b"version B");
+        assert!(status(&work)?.iter().all(|(_, changed)| !changed));
+
+        // A workspace left from an earlier project names a revision that doesn't exist here.
+        let mut manifest = read_manifest(&work)?;
+        manifest.entries[0].revision = "B.2".to_owned();
+        write_manifest(&work, &manifest)?;
+        checkout(&project, &number, &work, "latest")?;
+        assert_eq!(read_manifest(&work)?.entries[0].revision, "B.1");
+
+        // Edited on top of the missing revision: the edits are checked in as the next iteration.
+        let mut manifest = read_manifest(&work)?;
+        manifest.entries[0].revision = "B.2".to_owned();
+        write_manifest(&work, &manifest)?;
+        fs::write(work.join("TEL-0001_tube.sc"), b"edited")?;
+        let revisions = checkin(&project, &work)?;
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(revisions[0].id, "B.2");
+        assert_eq!(
+            fs::read(project.revision_dir(&number, "B.2").join("model.sc"))?,
+            b"edited"
+        );
+        assert_eq!(read_manifest(&work)?.entries[0].revision, "B.2");
+        assert!(!project.part_dir(&number).join("lock.toml").exists());
+        assert!(checkin(&project, &work)?.is_empty());
         Ok(())
     }
 
