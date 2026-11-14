@@ -18,3 +18,8 @@ sha2 = "0.10"
 tempfile = "3"
 toml = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Dependencies (zip inflate, XML parsing, egui) are built optimised even in debug builds, so
+# large 3MF assemblies load in seconds instead of tens of seconds.
+[profile.dev.package."*"]
+opt-level = 2

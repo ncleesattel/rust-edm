@@ -1,24 +1,30 @@
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
 use eframe::egui;
 use rust_edm::core::threemf::{self, Mesh};
 
-const TRIANGLE_LIMIT: usize = 120_000;
+/// Only a safety limit against broken files. Cutting real models off drops whole bodies from
+/// the view (an assembly 3MF from SolidCraft can have several million triangles).
+const TRIANGLE_LIMIT: usize = 50_000_000;
+
+/// Triangles drawn per frame while dragging, so rotating stays responsive on huge assemblies.
+const DRAG_TRIANGLES: usize = 400_000;
 
 /// Start view: azimuth and elevation (radians) of an isometric-like view, and zoom.
 pub const DEFAULT_ANGLE: f32 = 0.7;
 pub const DEFAULT_TILT: f32 = 0.62;
 pub const DEFAULT_ZOOM: f32 = 1.0;
 
-/// The last loaded 3MF file, kept so the file is not read and parsed again on every frame.
+/// The last requested 3MF file, kept so the file is not read and parsed again on every frame.
+/// It is loaded on a background thread; `mesh` stays `None` until loading has finished.
 struct CachedMesh {
     path: PathBuf,
     modified: Option<SystemTime>,
-    mesh: Result<Mesh, String>,
+    mesh: Mutex<Option<Result<Arc<Mesh>, String>>>,
 }
 
 fn cached_mesh(context: &egui::Context, path: &Path) -> Arc<CachedMesh> {
@@ -32,9 +38,17 @@ fn cached_mesh(context: &egui::Context, path: &Path) -> Arc<CachedMesh> {
     let cached = Arc::new(CachedMesh {
         path: path.to_path_buf(),
         modified,
-        mesh: threemf::load_3mf(path, TRIANGLE_LIMIT).map_err(|error| format!("{error:#}")),
+        mesh: Mutex::new(None),
     });
     context.data_mut(|data| data.insert_temp(id, cached.clone()));
+    let (loading, context) = (cached.clone(), context.clone());
+    std::thread::spawn(move || {
+        let mesh = threemf::load_3mf(&loading.path, TRIANGLE_LIMIT)
+            .map(Arc::new)
+            .map_err(|error| format!("{error:#}"));
+        *loading.mesh.lock().unwrap() = Some(mesh);
+        context.request_repaint();
+    });
     cached
 }
 
@@ -45,6 +59,7 @@ struct ViewKey {
     modified: Option<SystemTime>,
     view: [u32; 3],
     size: [usize; 2],
+    stride: usize,
 }
 
 #[derive(Clone)]
@@ -71,9 +86,17 @@ pub fn show(ui: &mut egui::Ui, path: &Path, angle: &mut f32, tilt: &mut f32, zoo
         *zoom = (*zoom * (scroll * 0.001).exp()).clamp(0.1, 8.0);
     }
     let cached = cached_mesh(ui.ctx(), path);
-    let mesh = match &cached.mesh {
-        Ok(mesh) => mesh,
-        Err(error) => {
+    let loaded = cached.mesh.lock().unwrap().clone();
+    let mesh = match &loaded {
+        None => {
+            ui.put(
+                egui::Rect::from_center_size(rect.center(), egui::vec2(220.0, 24.0)),
+                egui::Label::new("Loading 3D model…"),
+            );
+            return;
+        }
+        Some(Ok(mesh)) => mesh.as_ref(),
+        Some(Err(error)) => {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -90,18 +113,30 @@ pub fn show(ui: &mut egui::Ui, path: &Path, angle: &mut f32, tilt: &mut f32, zoo
         (rect.width() * resolution).round().clamp(1.0, 8192.0) as usize,
         (rect.height() * resolution).round().clamp(1.0, 8192.0) as usize,
     ];
+    // Very large models are thinned out while dragging or zooming and drawn completely once
+    // the interaction stops (the extra repaint makes sure that final frame is drawn).
+    let interacting = response.dragged() || (response.hovered() && scroll != 0.0);
+    let stride = if interacting {
+        mesh.triangles.len().div_ceil(DRAG_TRIANGLES).max(1)
+    } else {
+        1
+    };
+    if stride > 1 {
+        ui.ctx().request_repaint();
+    }
     let key = ViewKey {
         path: cached.path.clone(),
         modified: cached.modified,
         view: [angle.to_bits(), tilt.to_bits(), zoom.to_bits()],
         size,
+        stride,
     };
     let id = egui::Id::new("edm-3mf-viewer-image");
     let previous = ui.ctx().data(|data| data.get_temp::<CachedView>(id));
     let texture = match previous {
         Some(view) if view.key == key => view.texture,
         previous => {
-            let image = render_image(mesh, *angle, *tilt, *zoom, size);
+            let image = render_image(mesh, *angle, *tilt, *zoom, size, stride);
             let texture = match previous {
                 Some(mut view) => {
                     view.texture.set(image, egui::TextureOptions::LINEAR);
@@ -149,7 +184,14 @@ fn edge(a: [f32; 3], b: [f32; 3], p: [f32; 2]) -> f32 {
 ///
 /// Triangles are filled per pixel, so thin slivers (threads, small holes) cover at most the
 /// pixels they really touch; the egui polygon tessellator drew long spikes for them.
-fn render_image(mesh: &Mesh, angle: f32, tilt: f32, zoom: f32, size: [usize; 2]) -> egui::ColorImage {
+fn render_image(
+    mesh: &Mesh,
+    angle: f32,
+    tilt: f32,
+    zoom: f32,
+    size: [usize; 2],
+    stride: usize,
+) -> egui::ColorImage {
     let [width, height] = size;
     let mut image = egui::ColorImage::new(size, egui::Color32::TRANSPARENT);
     if width == 0 || height == 0 || mesh.triangles.is_empty() {
@@ -194,51 +236,21 @@ fn render_image(mesh: &Mesh, angle: f32, tilt: f32, zoom: f32, size: [usize; 2])
         .map(|v| [mid_x + v[0] * scale, mid_y - v[1] * scale, v[2]])
         .collect::<Vec<_>>();
     let mut depth = vec![f32::NEG_INFINITY; width * height];
-    for indices in &mesh.triangles {
-        let (Some(&a), Some(&b), Some(&c)) = (
-            screen.get(indices[0]),
-            screen.get(indices[1]),
-            screen.get(indices[2]),
-        ) else {
-            continue;
-        };
-        if ![a, b, c].iter().flatten().all(|value| value.is_finite()) {
-            continue;
+    // Horizontal bands are rasterized in parallel; each thread owns its rows of the buffers.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16);
+    let band_rows = height.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let bands = depth
+            .chunks_mut(band_rows * width)
+            .zip(image.pixels.chunks_mut(band_rows * width))
+            .enumerate();
+        for (band, (depth_band, pixel_band)) in bands {
+            let (screen, view) = (&screen, &view);
+            scope.spawn(move || {
+                rasterize(mesh, stride, screen, view, width, band * band_rows, depth_band, pixel_band)
+            });
         }
-        let area = edge(a, b, [c[0], c[1]]);
-        if area.abs() < 1e-12 {
-            continue;
-        }
-        let left = a[0].min(b[0]).min(c[0]).floor().max(0.0);
-        let right = a[0].max(b[0]).max(c[0]).ceil().min(width as f32 - 1.0);
-        let top = a[1].min(b[1]).min(c[1]).floor().max(0.0);
-        let bottom = a[1].max(b[1]).max(c[1]).ceil().min(height as f32 - 1.0);
-        if left > right || top > bottom {
-            continue;
-        }
-        let colour = shade_colour(face_light(
-            view[indices[0]],
-            view[indices[1]],
-            view[indices[2]],
-        ));
-        for y in top as usize..=bottom as usize {
-            for x in left as usize..=right as usize {
-                let p = [x as f32 + 0.5, y as f32 + 0.5];
-                let wa = edge(b, c, p) / area;
-                let wb = edge(c, a, p) / area;
-                let wc = edge(a, b, p) / area;
-                if wa < -1e-5 || wb < -1e-5 || wc < -1e-5 {
-                    continue;
-                }
-                let z = wa * a[2] + wb * b[2] + wc * c[2];
-                let index = y * width + x;
-                if z > depth[index] {
-                    depth[index] = z;
-                    image.pixels[index] = colour;
-                }
-            }
-        }
-    }
+    });
     // Outlines: a covered pixel next to background or to a clearly nearer surface.
     let step = radius * 0.02;
     let outline = egui::Color32::from_gray(30);
@@ -264,6 +276,69 @@ fn render_image(mesh: &Mesh, angle: f32, tilt: f32, zoom: f32, size: [usize; 2])
         }
     }
     image
+}
+
+/// Fills the triangles into the rows `first_row..` covered by one band of the depth and
+/// pixel buffers. Only every `stride`-th triangle is drawn (a quick preview while dragging).
+fn rasterize(
+    mesh: &Mesh,
+    stride: usize,
+    screen: &[[f32; 3]],
+    view: &[[f32; 3]],
+    width: usize,
+    first_row: usize,
+    depth: &mut [f32],
+    pixels: &mut [egui::Color32],
+) {
+    let last_row = first_row + depth.len() / width - 1;
+    for indices in mesh.triangles.iter().step_by(stride.max(1)) {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            screen.get(indices[0]),
+            screen.get(indices[1]),
+            screen.get(indices[2]),
+        ) else {
+            continue;
+        };
+        if ![a, b, c].iter().flatten().all(|value| value.is_finite()) {
+            continue;
+        }
+        let top = a[1].min(b[1]).min(c[1]).floor().max(first_row as f32);
+        let bottom = a[1].max(b[1]).max(c[1]).ceil().min(last_row as f32);
+        if top > bottom {
+            continue;
+        }
+        let left = a[0].min(b[0]).min(c[0]).floor().max(0.0);
+        let right = a[0].max(b[0]).max(c[0]).ceil().min(width as f32 - 1.0);
+        if left > right {
+            continue;
+        }
+        let area = edge(a, b, [c[0], c[1]]);
+        if area.abs() < 1e-12 {
+            continue;
+        }
+        let colour = shade_colour(face_light(
+            view[indices[0]],
+            view[indices[1]],
+            view[indices[2]],
+        ));
+        for y in top as usize..=bottom as usize {
+            for x in left as usize..=right as usize {
+                let p = [x as f32 + 0.5, y as f32 + 0.5];
+                let wa = edge(b, c, p) / area;
+                let wb = edge(c, a, p) / area;
+                let wc = edge(a, b, p) / area;
+                if wa < -1e-5 || wb < -1e-5 || wc < -1e-5 {
+                    continue;
+                }
+                let z = wa * a[2] + wb * b[2] + wc * c[2];
+                let index = (y - first_row) * width + x;
+                if z > depth[index] {
+                    depth[index] = z;
+                    pixels[index] = colour;
+                }
+            }
+        }
+    }
 }
 
 /// Brightness from 0 to 1 of a triangle in view space, lit from the upper left front.
@@ -340,14 +415,14 @@ mod tests {
 
     #[test]
     fn renders_a_solid_centred_cube_with_outline_and_clear_background() {
-        let image = render_image(&cube(), DEFAULT_ANGLE, DEFAULT_TILT, 1.0, [200, 160]);
+        let image = render_image(&cube(), DEFAULT_ANGLE, DEFAULT_TILT, 1.0, [200, 160], 1);
         let pixel = |x: usize, y: usize| image.pixels[y * 200 + x];
         assert_eq!(pixel(100, 80).a(), 255, "the centre is covered");
         assert_eq!(pixel(1, 1), egui::Color32::TRANSPARENT, "the corner is background");
         assert!(image.pixels.iter().any(|p| *p == egui::Color32::from_gray(30)), "outline drawn");
         // The rotation keeps the size steady and the cube stays inside the image.
         for angle in 0..32 {
-            let image = render_image(&cube(), angle as f32 * 0.2, DEFAULT_TILT, 1.0, [200, 160]);
+            let image = render_image(&cube(), angle as f32 * 0.2, DEFAULT_TILT, 1.0, [200, 160], 1);
             assert!(covered(&image) > 5_000);
             for x in 0..200 {
                 assert_eq!(image.pixels[x].a(), 0);
@@ -364,13 +439,13 @@ mod tests {
             vertices: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [50.0, 0.0001, 0.0001], [0.0, 0.0, 0.0001]],
             triangles: vec![[0, 1, 2], [0, 1, 3], [0, 0, 0], [0, 1, 99]],
         };
-        let image = render_image(&mesh, 0.0, 0.0, 1.0, [400, 400]);
+        let image = render_image(&mesh, 0.0, 0.0, 1.0, [400, 400], 1);
         assert!(covered(&image) <= 2 * 400, "covered {} pixels", covered(&image));
         mesh.vertices.push([f32::NAN, 0.0, 0.0]);
         mesh.triangles.push([0, 1, 4]);
-        let _ = render_image(&mesh, 0.3, 0.3, 8.0, [50, 50]);
-        let _ = render_image(&Mesh::default(), 0.0, 0.0, 1.0, [10, 10]);
-        let _ = render_image(&mesh, 0.0, 0.0, 1.0, [0, 0]);
+        let _ = render_image(&mesh, 0.3, 0.3, 8.0, [50, 50], 1);
+        let _ = render_image(&Mesh::default(), 0.0, 0.0, 1.0, [10, 10], 1);
+        let _ = render_image(&mesh, 0.0, 0.0, 1.0, [0, 0], 1);
     }
 
     #[test]
@@ -385,7 +460,7 @@ mod tests {
             // The front square comes first, so a renderer without depth test would paint over it.
             triangles: vec![[4, 5, 6], [4, 6, 7], [0, 1, 2], [0, 2, 3]],
         };
-        let image = render_image(&mesh, 0.0, 0.0, 1.0, [101, 101]);
+        let image = render_image(&mesh, 0.0, 0.0, 1.0, [101, 101], 1);
         // Outlines around the front square prove it stayed visible in front of the back one.
         let centre_row = &image.pixels[50 * 101..51 * 101];
         let outlines = centre_row.iter().filter(|p| **p == egui::Color32::from_gray(30)).count();
@@ -398,9 +473,11 @@ mod tests {
     #[ignore]
     fn render_real_file() {
         let path = std::env::var("EDM_RENDER_3MF").expect("EDM_RENDER_3MF");
-        let mesh = threemf::load_3mf(&path, TRIANGLE_LIMIT).unwrap();
         let started = std::time::Instant::now();
-        let image = render_image(&mesh, DEFAULT_ANGLE, DEFAULT_TILT, 1.0, [1200, 900]);
+        let mesh = threemf::load_3mf(&path, TRIANGLE_LIMIT).unwrap();
+        eprintln!("loaded in {:?}", started.elapsed());
+        let started = std::time::Instant::now();
+        let image = render_image(&mesh, DEFAULT_ANGLE, DEFAULT_TILT, 1.0, [1200, 900], 1);
         eprintln!("{} triangles rendered in {:?}", mesh.triangles.len(), started.elapsed());
         let bytes = image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
         image::RgbaImage::from_raw(1200, 900, bytes)

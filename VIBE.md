@@ -300,7 +300,11 @@ If `solidcraft-cli` is missing or fails, previews are skipped with a warning. Th
 
 **Caching**: The mesh is cached in `egui::Context::data` by file path and modification time. The rendered texture is cached by (file, view angles, zoom, pixel size) and only re-rendered when one changes; while dragging it renders at half resolution.
 
-**Known limitation**: No GPU acceleration. Works for models up to ~120k triangles. No assembly-level positioning — only single-part 3MF.
+**Loading** (`core/threemf.rs`): every object is read and placed via the 3MF `<build>` items and `<component>` transforms (SolidCraft writes all bodies of an assembly as separate objects already in place). There is **no real triangle cap** (only a 50M safety limit): an earlier 120k cap silently dropped every body after the limit, so parts were missing in big assemblies. The XML is streamed from the zip, and the file is loaded on a background thread; the view shows "Loading 3D model…" meanwhile.
+
+**Speed**: rows are rasterized in parallel bands (one thread per core). While dragging or zooming, at most `DRAG_TRIANGLES` (400k) are drawn (every n-th triangle) at half resolution; the full model is drawn when the interaction stops. Dependencies are built with `opt-level = 2` in the dev profile (`Cargo.toml`). Measured in a debug build on the mirror assembly (3.4M triangles, 237 MB XML): about 4 s load and 1.5 s per full frame.
+
+**Known limitation**: No GPU acceleration; the full-quality frame is rendered on the UI thread.
 
 ---
 
@@ -399,7 +403,7 @@ All commands take the project path as the first argument (except `status` which 
 
 ## 11. Known Limitations and Future Work
 
-- **3D viewer**: CPU-only, no GPU (about 0.2 s per full frame for 120k triangles in a debug build). Triangle cap at 120,000, so very large assembly 3MF files are shown incomplete; loading happens on the UI thread.
+- **3D viewer**: CPU-only, no GPU. Multi-million-triangle assemblies take about 1.5 s per full-quality frame in a debug build (a release build is much faster); the thinned preview keeps dragging usable.
 - **Read-only views**: Cached in `~/.cache/rust-edm/views/` and never cleaned up automatically.
 - **Structure view**: Follows the latest revision of each assembly, not the configuration (released/baseline) selected on the Workspace tab.
 - **Multi-user**: Not supported. Single lock file per part.
