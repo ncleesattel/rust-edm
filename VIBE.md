@@ -347,7 +347,7 @@ Buttons are enabled/disabled based on context (`Enabled` struct). Configuration 
 
 Two views, toggled by **List** / **Structure** buttons:
 - **List**: All parts sorted by number.
-- **Structure**: Product tree from the BOM of each assembly's revision in the **configuration chosen on the Workspace tab** (`PartRow::shown`, via `workspace::select_revision`; `PartRow::latest` is still used for Revise/Release). Changing the configuration reloads the rows (`shown_configuration`). Parts without a revision in the configuration are greyed with "—". Assemblies before parts. Quantities shown for ×2 and above. Parts used by multiple assemblies appear under each. Cycles are detected and stopped.
+- **Structure**: Product tree from the BOM of each assembly's revision in the **configuration chosen on the Workspace tab** (`PartRow::shown`, via `workspace::select_revision`; `PartRow::latest` is still used for Revise/Release). Changing the configuration reloads the rows (`shown_configuration`). Parts without a revision in the configuration are greyed with "—". Parts before sub-assemblies at every level (`structure_order`), each group by number. Quantities shown for ×2 and above. Parts used by multiple assemblies appear under each. Cycles are detected and stopped.
 
 Each row has an icon (part/assembly), number, name, revision, quantity, a green check (`Icon::Released`, `assets/icons/released.svg`) when the shown revision is Released, and lock indicator. Right-click menu provides all actions. Double-click opens in SolidCraft.
 

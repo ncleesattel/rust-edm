@@ -1,0 +1,6 @@
+1. Change the sort order in the structure tree, so that the parts are listed at the top and the
+subassemblies are listed below the parts. That should make reading easier.
+2. Change the release filter, so that it can filter for latest, as it is now and release A, B, C... and so on for the top level release.
+To make that happen, the old release structures must be available. That would make it possible to switch back and forth for different configurations.
+3. Enable the roll-back to a previous part or assembly version. Say version C is superior to E. Make it possible to release version C to F.
+

@@ -2479,10 +2479,10 @@ fn folder_name_from(name: &str) -> String {
     folder.trim_end_matches('_').to_owned()
 }
 
-/// Assemblies before parts, then by part number.
+/// Parts before assemblies, then by part number.
 fn structure_order(a: &PartRow, b: &PartRow) -> Ordering {
-    (a.part.kind != PartKind::Assembly, &a.part.number)
-        .cmp(&(b.part.kind != PartKind::Assembly, &b.part.number))
+    (a.part.kind == PartKind::Assembly, &a.part.number)
+        .cmp(&(b.part.kind == PartKind::Assembly, &b.part.number))
 }
 
 /// The product structure, from the latest parts list of every assembly. Parts that no other part
@@ -2820,14 +2820,14 @@ mod tests {
         assert_eq!(
             outline(&part_tree(&rows)),
             [
+                "TEL-0006",
                 "TEL-0005",
+                "  TEL-0003 x2",
                 "  TEL-0004 x1",
                 "    TEL-0001 x4",
                 "    TEL-0002 x1",
-                "  TEL-0003 x2",
                 "TEL-0007",
                 "  TEL-0003 x3",
-                "TEL-0006",
             ]
         );
     }
