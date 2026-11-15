@@ -557,8 +557,129 @@ fn relink_entries(
     Ok(())
 }
 
-/// The revision of `number` a configuration (`latest`, `released`, `baseline:<name>`) uses.
+/// A released revision of a top-level assembly. As the configuration `release:<number>:<revision>`
+/// it shows the whole tree exactly as it was released.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseConfiguration {
+    pub number: String,
+    pub name: String,
+    /// The full revision id, e.g. `A.3`.
+    pub revision: String,
+}
+
+impl ReleaseConfiguration {
+    /// The configuration string, e.g. `release:TEL-0008:A.3`.
+    pub fn key(&self) -> String {
+        format!("release:{}:{}", self.number, self.revision)
+    }
+
+    /// e.g. `TEL-0008 Telescope - Release A`.
+    pub fn label(&self) -> String {
+        format!("{} {} - Release {}", self.number, self.name, revision_letter(&self.revision))
+    }
+}
+
+/// The revision letter of an id (`A` for `A.3`).
+pub fn revision_letter(revision: &str) -> &str {
+    revision.split_once('.').map_or(revision, |(major, _)| major)
+}
+
+/// The released revisions of every top-level assembly (one no other part's latest revision uses),
+/// by number, then oldest release first.
+pub fn release_configurations(project: &Project) -> Result<Vec<ReleaseConfiguration>> {
+    let parts = project.list_parts()?;
+    let mut used = BTreeSet::new();
+    for part in &parts {
+        if let Ok(latest) = project.latest_revision(&part.number) {
+            for child in project.effective_bom(&part.number, &latest).unwrap_or_default() {
+                if child.number != part.number {
+                    used.insert(child.number);
+                }
+            }
+        }
+    }
+    let mut releases = Vec::new();
+    for part in parts {
+        if part.kind != PartKind::Assembly || used.contains(&part.number) {
+            continue;
+        }
+        for revision in project.revisions(&part.number)? {
+            if revision.state == RevisionState::Released {
+                releases.push(ReleaseConfiguration {
+                    number: part.number.clone(),
+                    name: part.name.clone(),
+                    revision: revision.id,
+                });
+            }
+        }
+    }
+    Ok(releases)
+}
+
+type ReleaseTreeCache = BTreeMap<(PathBuf, String, String), BTreeMap<String, String>>;
+
+static RELEASE_TREES: std::sync::Mutex<ReleaseTreeCache> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Every part (number -> revision id) in the tree of a released revision, following the exact
+/// revisions each assembly links to, the top itself included. `revision` may also be just the
+/// letter (`A`) of a released revision. Released revisions never change, so the result is cached.
+pub fn release_tree_revisions(
+    project: &Project,
+    number: &str,
+    revision: &str,
+) -> Result<BTreeMap<String, String>> {
+    let top = if revision.contains('.') {
+        project.revision(number, revision)?
+    } else {
+        project
+            .revisions(number)?
+            .into_iter()
+            .rev()
+            .find(|r| r.state == RevisionState::Released && revision_letter(&r.id) == revision)
+            .with_context(|| format!("{number} has no released revision {revision}"))?
+    };
+    ensure!(
+        top.state == RevisionState::Released,
+        "{number} {} is not released",
+        top.id
+    );
+    let key = (project.root().to_path_buf(), number.to_owned(), top.id.clone());
+    if let Some(tree) = RELEASE_TREES.lock().ok().and_then(|cache| cache.get(&key).cloned()) {
+        return Ok(tree);
+    }
+    let mut tree = BTreeMap::new();
+    tree.insert(number.to_owned(), top.id.clone());
+    let mut pending = vec![(number.to_owned(), top)];
+    while let Some((parent, revision)) = pending.pop() {
+        for (child, child_rev) in project.bom_revisions(&parent, &revision)? {
+            // A part used twice keeps the first revision found; a flat workspace holds only one.
+            if tree.contains_key(&child) {
+                continue;
+            }
+            tree.insert(child.clone(), child_rev.clone());
+            let child_revision = project.revision(&child, &child_rev)?;
+            pending.push((child, child_revision));
+        }
+    }
+    if let Ok(mut cache) = RELEASE_TREES.lock() {
+        cache.insert(key, tree.clone());
+    }
+    Ok(tree)
+}
+
+/// The revision of `number` a configuration uses: `latest`, `released` (latest released),
+/// `baseline:<name>`, or `release:<top number>:<revision>` (the tree of one top-level release).
 pub fn select_revision(project: &Project, number: &str, configuration: &str) -> Result<Revision> {
+    if let Some(release) = configuration.strip_prefix("release:") {
+        let (top, revision) = release
+            .rsplit_once(':')
+            .context("a release configuration is release:<number>:<revision>")?;
+        let tree = release_tree_revisions(project, top, revision)?;
+        let id = tree
+            .get(number)
+            .with_context(|| format!("part is not included in release {top} {revision}"))?;
+        return project.revision(number, id);
+    }
     if let Some(name) = configuration.strip_prefix("baseline:") {
         ensure!(safe_name(name), "invalid baseline name");
         let baseline: Baseline = read_toml(
@@ -1619,6 +1740,98 @@ mod tests {
         assert_eq!(parents[0].revision, None);
         assert!(parents[0].problem.as_deref().unwrap().contains("checked out"));
         assert_eq!(project.latest_revision(&top.number)?.id, "B.2");
+        Ok(())
+    }
+
+    #[test]
+    fn every_top_level_release_stays_available_as_a_configuration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let source = |name: &str, json: &str| -> Result<PathBuf> {
+            let path = temp.path().join(name);
+            write_sc(&path, json)?;
+            Ok(path)
+        };
+        let tube = project.create_part("Tube", PartKind::Part, "TEL-0001_tube", "", &[source("tube.sc", "{}")?])?;
+        let bolt = project.create_part("Bolt", PartKind::Part, "TEL-0002_bolt", "", &[source("bolt.sc", "{}")?])?;
+        let set = project.create_part(
+            "Bracket set",
+            PartKind::Assembly,
+            "TEL-0003_bracket_set",
+            "",
+            &[source(
+                "set.sc",
+                r#"{"links":{"1":{"path":"../../TEL-0002/A.1/model.sc"}},"occurrences":[{"component":1},{"component":1}]}"#,
+            )?],
+        )?;
+        let top = project.create_part(
+            "Telescope",
+            PartKind::Assembly,
+            "TEL-0004_telescope",
+            "",
+            &[source(
+                "top.sc",
+                r#"{"links":{"1":{"path":"../../TEL-0001/A.1/model.sc"},"2":{"path":"../../TEL-0003/A.1/model.sc"}},"occurrences":[{"component":1},{"component":2}]}"#,
+            )?],
+        )?;
+        assert!(release_configurations(&project)?.is_empty());
+        project.release_with_children(&top.number, "A.1")?;
+        project.revise_with_parents(&bolt.number, "longer bolt")?;
+        project.release_with_children(&top.number, "B.1")?;
+        // A part made after both releases is in neither of them.
+        let later = project.create_part("Cap", PartKind::Part, "TEL-0005_cap", "", &[source("cap.sc", "{}")?])?;
+
+        let releases = release_configurations(&project)?;
+        assert_eq!(
+            releases.iter().map(ReleaseConfiguration::key).collect::<Vec<_>>(),
+            ["release:TEL-0004:A.1", "release:TEL-0004:B.1"],
+            "only the top assembly, oldest release first"
+        );
+        assert_eq!(releases[0].label(), "TEL-0004 Telescope - Release A");
+
+        let shown = |configuration: &str| -> Vec<String> {
+            [&tube.number, &bolt.number, &set.number, &top.number, &later.number]
+                .iter()
+                .map(|number| {
+                    select_revision(&project, number, configuration)
+                        .map_or_else(|_| "-".to_owned(), |revision| revision.id)
+                })
+                .collect()
+        };
+        assert_eq!(shown("release:TEL-0004:A.1"), ["A.1", "A.1", "A.1", "A.1", "-"]);
+        assert_eq!(shown("release:TEL-0004:A"), ["A.1", "A.1", "A.1", "A.1", "-"]);
+        assert_eq!(shown("release:TEL-0004:B"), ["A.1", "B.1", "B.1", "B.1", "-"]);
+        // "Latest released" now only reaches release B; release A is still there by name.
+        assert_eq!(shown("released"), ["A.1", "B.1", "B.1", "B.1", "-"]);
+        assert_eq!(shown("latest"), ["A.1", "B.1", "B.1", "B.1", "A.1"]);
+
+        // A revision in work is not a release, and a letter that was never released is refused.
+        project.revise(&top.number, "next")?;
+        assert!(select_revision(&project, &top.number, "release:TEL-0004:C.1").is_err());
+        assert!(select_revision(&project, &top.number, "release:TEL-0004:D").is_err());
+        assert_eq!(release_configurations(&project)?.len(), 2);
+
+        // Checking out release A brings the old tree back into a workspace.
+        let workspace = temp.path().join("workspace");
+        add_to_workspace(&project, &top.number, &workspace, "release:TEL-0004:A")?;
+        let manifest = read_manifest(&workspace)?;
+        let mut entries: Vec<(String, String)> = manifest
+            .entries
+            .iter()
+            .map(|entry| (entry.number.clone(), entry.revision.clone()))
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            [
+                ("TEL-0001".to_owned(), "A.1".to_owned()),
+                ("TEL-0002".to_owned(), "A.1".to_owned()),
+                ("TEL-0003".to_owned(), "A.1".to_owned()),
+                ("TEL-0004".to_owned(), "A.1".to_owned()),
+            ]
+        );
+        let local = link_paths(&workspace.join("TEL-0003_bracket_set.sc"))?;
+        assert_eq!(local["1"], "TEL-0002_bolt.sc");
         Ok(())
     }
 

@@ -11,8 +11,8 @@ use rust_edm::core::{
     step_import::{ImportOptions, import_step, read_structure},
     workspace::{
         add_to_workspace, checkin_report, checkout, default_view_dir, delete_part, new_assembly,
-        open_read_only_view, read_manifest, remove_from_workspace, save_baseline, select_revision,
-        status,
+        open_read_only_view, read_manifest, release_configurations, remove_from_workspace,
+        save_baseline, select_revision, status,
     },
 };
 
@@ -114,9 +114,13 @@ enum Command {
     /// List the parts with the revision a configuration uses
     List {
         project: PathBuf,
-        /// latest, released or baseline:<name>
+        /// latest, released, baseline:<name> or release:<top number>:<revision>, e.g. release:TEL-0008:A
         #[arg(long, default_value = "latest")]
         config: String,
+    },
+    /// List the releases of the top-level assemblies, usable as --config release:<number>:<revision>
+    Releases {
+        project: PathBuf,
     },
     Show {
         project: PathBuf,
@@ -457,6 +461,16 @@ fn run() -> Result<()> {
                     revision.id,
                     format!("{:?}", revision.state)
                 );
+            }
+        }
+        Command::Releases { project } => {
+            let project = Project::open(project)?;
+            let releases = release_configurations(&project)?;
+            if releases.is_empty() {
+                println!("No top-level assembly has been released yet");
+            }
+            for release in releases {
+                println!("{}  {}", release.key(), release.label());
             }
         }
         Command::Show { project, number } => {

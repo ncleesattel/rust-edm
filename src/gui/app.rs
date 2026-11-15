@@ -17,8 +17,9 @@ use rust_edm::core::{
     stepfile::StepStructure,
     workspace::{
         add_to_workspace, baselines, checkin_report, checkout, default_view_dir, delete_part,
-        is_workspace, new_assembly, open_read_only_view, read_manifest, remove_from_workspace,
-        save_baseline, select_revision, status,
+        is_workspace, new_assembly, open_read_only_view, read_manifest, release_configurations,
+        remove_from_workspace, revision_letter, save_baseline, select_revision, status,
+        ReleaseConfiguration,
     },
 };
 
@@ -225,6 +226,8 @@ pub struct EdmApp {
     /// The configuration `parts` was read with; a different `configuration` triggers a reload.
     shown_configuration: String,
     baselines: Vec<String>,
+    /// Released revisions of the top-level assemblies, usable as `release:` configurations.
+    releases: Vec<ReleaseConfiguration>,
     image_path: Option<PathBuf>,
     image: Option<egui::TextureHandle>,
     viewer_angle: f32,
@@ -277,6 +280,7 @@ impl EdmApp {
             configuration: "latest".to_owned(),
             shown_configuration: "latest".to_owned(),
             baselines: Vec::new(),
+            releases: Vec::new(),
             image_path: None,
             image: None,
             viewer_angle: viewer::DEFAULT_ANGLE,
@@ -379,6 +383,7 @@ impl EdmApp {
             Err(error) => self.message = format!("Could not read parts: {error:#}"),
         }
         self.baselines = baselines(project).unwrap_or_default();
+        self.releases = release_configurations(project).unwrap_or_default();
         self.reload_workspace_parts();
         if !self
             .selected
@@ -1068,18 +1073,14 @@ impl EdmApp {
                     );
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Configuration").small());
-                        egui::ComboBox::from_id_salt("configuration")
-                            .width(130.0)
-                            .selected_text(configuration_label(&self.configuration))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.configuration, "latest".to_owned(), "Latest");
-                                ui.selectable_value(&mut self.configuration, "released".to_owned(), "Latest released");
-                                for name in &self.baselines {
-                                    let value = format!("baseline:{name}");
-                                    let label = configuration_label(&value);
-                                    ui.selectable_value(&mut self.configuration, value, label);
-                                }
-                            });
+                        configuration_combo(
+                            ui,
+                            "configuration",
+                            180.0,
+                            &mut self.configuration,
+                            &self.baselines,
+                            &self.releases,
+                        );
                         push(
                             ribbon::small_button(ui, Icon::OpenFolder, "Open folder", on.workspace, "Show the workspace folder in the file manager"),
                             Action::OpenWorkspaceFolder,
@@ -1169,12 +1170,30 @@ impl EdmApp {
                 ui.selectable_value(&mut self.flat_list, true, "List")
                     .on_hover_text("All parts and assemblies in number order");
                 ui.selectable_value(&mut self.flat_list, false, "Structure").on_hover_text(
-                    "Assemblies with their sub-assemblies and parts, in the revisions of the configuration chosen on the Workspace tab",
+                    "Assemblies with their sub-assemblies and parts, in the revisions of the configuration chosen below",
                 );
             });
         });
+        ui.horizontal(|ui| {
+            ui.label("Show");
+            configuration_combo(
+                ui,
+                "configuration-parts",
+                ui.available_width() - 8.0,
+                &mut self.configuration,
+                &self.baselines,
+                &self.releases,
+            );
+        });
         ui.separator();
         let mut clicked = None;
+        // A release shows only its own tree; parts made later or left out are not part of it.
+        let release_only = self.configuration.starts_with("release:");
+        let tree_rows: Vec<PartRow> = if release_only {
+            self.parts.iter().filter(|row| row.shown.is_some()).cloned().collect()
+        } else {
+            Vec::new()
+        };
         let view = PartListView {
             rows: self
                 .parts
@@ -1190,7 +1209,8 @@ impl EdmApp {
                     ui.horizontal(|ui| part_row(ui, row, None, &view, &mut clicked, actions));
                 }
             } else {
-                for node in &part_tree(&self.parts) {
+                let rows = if release_only { &tree_rows } else { &self.parts };
+                for node in &part_tree(rows) {
                     tree_node(ui, egui::Id::new("part-tree"), node, &view, &mut clicked, actions);
                 }
             }
@@ -1248,7 +1268,7 @@ impl EdmApp {
         let Some(revision) = row.shown else {
             if row.latest.is_some() {
                 ui.label(format!(
-                    "No revision in the configuration \"{}\"; choose Latest on the Workspace tab to see it",
+                    "No revision in the configuration \"{}\"; choose Latest above the parts list to see it",
                     configuration_label(&self.configuration)
                 ));
             } else {
@@ -2461,10 +2481,63 @@ fn configuration_label(configuration: &str) -> String {
     match configuration {
         "latest" => "Latest".to_owned(),
         "released" => "Latest released".to_owned(),
-        other => other
-            .strip_prefix("baseline:")
-            .map_or(other.to_owned(), |name| format!("Baseline {name}")),
+        other => {
+            if let Some((number, revision)) =
+                other.strip_prefix("release:").and_then(|release| release.rsplit_once(':'))
+            {
+                format!("{number} Release {}", revision_letter(revision))
+            } else {
+                other
+                    .strip_prefix("baseline:")
+                    .map_or(other.to_owned(), |name| format!("Baseline {name}"))
+            }
+        }
     }
+}
+
+/// Chooses the configuration: Latest, Latest released, every release of a top-level assembly
+/// (the tree exactly as released) and the saved baselines.
+fn configuration_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    configuration: &mut String,
+    baselines: &[String],
+    releases: &[ReleaseConfiguration],
+) {
+    let selected = releases
+        .iter()
+        .find(|release| release.key() == *configuration)
+        .map_or_else(|| configuration_label(configuration), ReleaseConfiguration::label);
+    egui::ComboBox::from_id_salt(id)
+        .width(width.max(120.0))
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(configuration, "latest".to_owned(), "Latest")
+                .on_hover_text("The newest revision of every part, in work or released");
+            ui.selectable_value(configuration, "released".to_owned(), "Latest released")
+                .on_hover_text("The newest released revision of every part");
+            if !releases.is_empty() {
+                ui.separator();
+                ui.label(egui::RichText::new("Releases").small().weak());
+                for release in releases {
+                    ui.selectable_value(configuration, release.key(), release.label())
+                        .on_hover_text(format!(
+                            "{} {} and every part below it exactly as released",
+                            release.number, release.revision
+                        ));
+                }
+            }
+            if !baselines.is_empty() {
+                ui.separator();
+                ui.label(egui::RichText::new("Baselines").small().weak());
+                for name in baselines {
+                    let value = format!("baseline:{name}");
+                    let label = configuration_label(&value);
+                    ui.selectable_value(configuration, value, label);
+                }
+            }
+        });
 }
 
 fn folder_name_from(name: &str) -> String {
@@ -2928,5 +3001,6 @@ mod tests {
     fn labels_configurations() {
         assert_eq!(configuration_label("released"), "Latest released");
         assert_eq!(configuration_label("baseline:v1"), "Baseline v1");
+        assert_eq!(configuration_label("release:TEL-0008:B.2"), "TEL-0008 Release B");
     }
 }

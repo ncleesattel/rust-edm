@@ -167,7 +167,9 @@ All types are `serde`-serializable and stored as TOML.
 3. Each file gets a flat name: `<file_stem>.sc` for models, `<file_stem>_<original_name>` for others.
 4. Rewrites links in `.sc` files to point to flat workspace names.
 5. Creates `lock.toml` for each part.
-6. Configuration determines which revision: `"latest"` (latest non-Obsolete), `"released"` (latest Released), or `"baseline:<name>"`.
+6. Configuration determines which revision: `"latest"` (latest non-Obsolete), `"released"` (latest Released), `"baseline:<name>"`, or `"release:<top number>:<revision>"`.
+   - **Release configurations** (`workspace.rs`: `release_configurations`, `release_tree_revisions`, `select_revision`): every Released revision of a top-level assembly (an assembly no other part's *latest* revision uses) is a configuration, e.g. `release:TEL-0008:A.1`, labelled "TEL-0008 Telescope - Release A". The revision may also be just the letter (`release:TEL-0008:A` = newest released iteration of A). The tree is derived on the fly by following the exact revision folders each released assembly links to (`bom_revisions`), so old release structures stay available without extra files. Parts outside that tree have no revision in it (greyed out / hidden in the Structure view). Results are cached in a process-wide map because released revisions are immutable.
+   - GUI: the configuration combo (`configuration_combo` in `app.rs`) sits on the Workspace tab and above the parts panel; it lists Latest, Latest released, the releases, then baselines. CLI: `edm releases <project>` lists them.
 
 ### 5.4 Check-in
 
@@ -387,7 +389,8 @@ All commands take the project path as the first argument (except `status` which 
 | `add <project> <number> <files...>` | Add files to the latest InWork revision |
 | `revise <project> <number> --comment` | Start a new major revision; assemblies above get new revisions too |
 | `release <project> <number> <revision> [--with-children]` | Release a revision; assemblies need released children, or `--with-children` releases the whole tree |
-| `list <project> [--config latest/released/baseline:<name>]` | List all parts with the configuration's revision |
+| `list <project> [--config latest/released/baseline:<name>/release:<number>:<rev>]` | List all parts with the configuration's revision |
+| `releases <project>` | List the releases of top-level assemblies usable as `release:` configurations |
 | `show <project> <number>` | Show part details, revisions, BOM |
 | `checkout <project> <number> <workspace> --config` | Check out a part tree |
 | `add-to-workspace <project> <number> <workspace>` | Add to workspace without locking |
