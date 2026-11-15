@@ -57,6 +57,8 @@ enum Action {
     ImportStep,
     AddFiles,
     Revise,
+    /// Bring back an older revision as a new one; `Some` preselects that revision.
+    RollBack(Option<String>),
     Release,
     UpdateParts,
     ChooseWorkspace,
@@ -131,6 +133,8 @@ struct Enabled {
     part: bool,
     in_work: bool,
     revisable: bool,
+    /// The selected part has older revisions and is not checked out.
+    rollable: bool,
     workspace: bool,
     checked_out_here: bool,
     locked: bool,
@@ -209,6 +213,21 @@ struct ReleaseDialog {
     error: Option<String>,
 }
 
+/// Brings back an older revision (e.g. C.1) as a new revision (e.g. F.1), optionally released.
+struct RollBackDialog {
+    number: String,
+    title: String,
+    /// Older revisions that can be brought back: (id, state, comment), newest first.
+    revisions: Vec<(String, RevisionState, String)>,
+    latest: String,
+    /// The id the new revision will get.
+    target: String,
+    source: String,
+    comment: String,
+    release: bool,
+    error: Option<String>,
+}
+
 pub struct EdmApp {
     project_path: Option<PathBuf>,
     project: Option<Project>,
@@ -257,6 +276,7 @@ pub struct EdmApp {
     open_choice: Option<String>,
     removal: Option<RemovalDialog>,
     release: Option<ReleaseDialog>,
+    roll_back: Option<RollBackDialog>,
     step_import: Option<StepImportDialog>,
     status_rows: Option<Vec<(String, bool)>>,
     settings: Option<SettingsDialog>,
@@ -310,6 +330,7 @@ impl EdmApp {
             open_choice: None,
             removal: None,
             release: None,
+            roll_back: None,
             step_import: None,
             status_rows: None,
             settings: None,
@@ -551,6 +572,7 @@ impl EdmApp {
             if let Some(latest) = &row.latest {
                 enabled.in_work = latest.state == RevisionState::InWork && row.lock.is_none();
                 enabled.revisable = latest.state != RevisionState::InWork && row.lock.is_none();
+                enabled.rollable = latest.id != "A.1" && row.lock.is_none();
             }
         }
         enabled
@@ -795,6 +817,48 @@ impl EdmApp {
                     Err(error) => format!("Could not release: {error:#}"),
                 };
                 self.reload();
+            }
+            Action::RollBack(source) => {
+                let (Some(project), Some(number)) = (&self.project, number) else {
+                    return;
+                };
+                let prepared = (|| -> Result<RollBackDialog> {
+                    let part = project.part(&number)?;
+                    let mut revisions = project.revisions(&number)?;
+                    let latest = revisions.pop().context("the part has no revisions")?;
+                    anyhow::ensure!(!revisions.is_empty(), "{number} has no older revision to roll back to");
+                    let target = project.roll_back_target(&number)?;
+                    let revisions: Vec<(String, RevisionState, String)> = revisions
+                        .into_iter()
+                        .rev()
+                        .map(|revision| (revision.id, revision.state, revision.comment))
+                        .collect();
+                    // Preselect the asked-for revision, else the newest released older one.
+                    let source = source
+                        .filter(|id| revisions.iter().any(|(r, _, _)| r == id))
+                        .or_else(|| {
+                            revisions
+                                .iter()
+                                .find(|(_, state, _)| *state == RevisionState::Released)
+                                .map(|(id, _, _)| id.clone())
+                        })
+                        .unwrap_or_else(|| revisions[0].0.clone());
+                    Ok(RollBackDialog {
+                        title: format!("{number} {}", part.name),
+                        number: number.clone(),
+                        revisions,
+                        latest: latest.id,
+                        target,
+                        source,
+                        comment: String::new(),
+                        release: true,
+                        error: None,
+                    })
+                })();
+                match prepared {
+                    Ok(dialog) => self.roll_back = Some(dialog),
+                    Err(error) => self.message = format!("Could not roll back: {error:#}"),
+                }
             }
             Action::ReleaseForm => self.open_release_form(),
             Action::Verify => {
@@ -1042,6 +1106,10 @@ impl EdmApp {
                     push(
                         ribbon::large_button(ui, Icon::Revise, "Revise", on.revisable, "Start the next revision (e.g. B.1) of a released part"),
                         Action::Revise,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::RollBack, "Roll back", on.rollable, "Bring back an older revision (e.g. C) as the next revision (e.g. F), ready to release"),
+                        Action::RollBack(None),
                     );
                     push(
                         ribbon::large_button(ui, Icon::Release, "Release", on.in_work, "Release the in-work revision; it becomes read-only"),
@@ -1348,12 +1416,26 @@ impl EdmApp {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     ui.label(egui::RichText::new("Revisions").strong());
                     if let Ok(revisions) = project.revisions(&part.number) {
-                        egui::Grid::new("history").num_columns(4).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                        let latest = revisions.last().map(|revision| revision.id.clone());
+                        let can_roll_back = self.selected_row().is_some_and(|row| row.lock.is_none());
+                        egui::Grid::new("history").num_columns(5).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
                             for item in revisions.into_iter().rev() {
                                 ui.label(egui::RichText::new(&item.id).strong());
                                 ui.label(format!("{:?}", item.state));
                                 ui.label(local_time(&item.created));
                                 ui.label(&item.comment);
+                                if Some(&item.id) != latest.as_ref()
+                                    && ui
+                                        .add_enabled(
+                                            can_roll_back,
+                                            egui::Button::image_and_text(Icon::RollBack.image(14.0), "Roll back…").small(),
+                                        )
+                                        .on_hover_text(format!("Bring {} back as the next revision", item.id))
+                                        .on_disabled_hover_text("Check the part in first")
+                                        .clicked()
+                                {
+                                    actions.push(Action::RollBack(Some(item.id.clone())));
+                                }
                                 ui.end_row();
                             }
                         });
@@ -1487,6 +1569,7 @@ impl EdmApp {
         self.open_choice_dialog(context);
         self.removal_dialog(context);
         self.release_dialog(context);
+        self.roll_back_dialog(context);
         self.status_window(context);
         self.settings_dialog(context);
         self.verify_window(context);
@@ -1744,6 +1827,114 @@ impl EdmApp {
                 self.message = format!("Could not release: {error:#}");
                 dialog.error = Some(format!("{error:#}"));
                 self.release = Some(dialog);
+            }
+        }
+    }
+
+    fn roll_back_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.roll_back.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let warning = egui::Color32::from_rgb(198, 40, 40);
+        egui::Window::new("Roll back")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(context, |ui| {
+                ui.label(egui::RichText::new(&dialog.title).strong());
+                ui.add_space(4.0);
+                ui.label(format!(
+                    "The files and parts list of the chosen revision are copied into a new revision {}. The latest revision {} and all others stay unchanged in the history.",
+                    dialog.target, dialog.latest
+                ));
+                ui.add_space(6.0);
+                egui::Grid::new("roll-back").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Bring back");
+                    egui::ComboBox::from_id_salt("roll-back-source")
+                        .width(300.0)
+                        .selected_text(&dialog.source)
+                        .show_ui(ui, |ui| {
+                            for (id, state, comment) in &dialog.revisions {
+                                let label = format!("{id}  ({state:?})  {comment}");
+                                ui.selectable_value(&mut dialog.source, id.clone(), label);
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("New revision");
+                    ui.label(egui::RichText::new(format!("{}  (copy of {})", dialog.target, dialog.source)).strong());
+                    ui.end_row();
+                    ui.label("Comment");
+                    ui.text_edit_singleline(&mut dialog.comment);
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut dialog.release,
+                    format!("Release {} right away (with any unreleased parts below it)", dialog.target),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Assemblies that use this part get new revisions linking to it, up to the top assembly.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                if let Some(error) = &dialog.error {
+                    ui.label(egui::RichText::new(error).color(warning));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let label = format!("Roll back to {}", dialog.source);
+                    if ui.add(egui::Button::image_and_text(Icon::RollBack.image(18.0), label)).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !confirm {
+            self.roll_back = Some(dialog);
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        let comment = if dialog.comment.trim().is_empty() {
+            "Rolled back from GUI".to_owned()
+        } else {
+            dialog.comment.clone()
+        };
+        match project.roll_back_with_parents(&dialog.number, &dialog.source, &comment) {
+            Ok((revision, parents)) => {
+                let mut message = format!(
+                    "Rolled back {} to {} as {}{}",
+                    dialog.number,
+                    dialog.source,
+                    revision.id,
+                    parent_updates_text(&parents)
+                );
+                if dialog.release {
+                    match project.release_tree(&dialog.number, &revision.id, true) {
+                        Ok(outcome) => message = format!("{message}. {}", release_text(&outcome)),
+                        Err(error) => {
+                            message = format!("{message}. Could not release {}: {error:#}", revision.id)
+                        }
+                    }
+                }
+                self.message = message;
+                self.reload();
+            }
+            Err(error) => {
+                self.message = format!("Could not roll back: {error:#}");
+                dialog.error = Some(format!("{error:#}"));
+                self.roll_back = Some(dialog);
             }
         }
     }
@@ -2819,6 +3010,7 @@ fn part_row(
             (Icon::AddToWorkspace, "Add to workspace", Action::AddToWorkspace, true),
             (Icon::AssemblyNew, "New assembly with this part", Action::NewAssembly, true),
             (Icon::Revise, "Revise", Action::Revise, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state != RevisionState::InWork)),
+            (Icon::RollBack, "Roll back…", Action::RollBack(None), row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.id != "A.1")),
             (Icon::Release, "Release", Action::Release, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state == RevisionState::InWork)),
             (Icon::RemoveFromWorkspace, "Remove from workspace", Action::RemoveFromWorkspace, view.workspace_parts.contains(&row.part.number)),
             (Icon::Delete, "Delete…", Action::Delete, true),

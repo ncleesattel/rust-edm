@@ -531,6 +531,86 @@ impl Project {
         Ok(revision)
     }
 
+    /// Brings back an older revision (e.g. `C.2` when `C` was better than `E`): its files and parts
+    /// list are copied into a new in-work revision, ready to be released. After a released or
+    /// obsolete latest revision that is the next letter (`F.1`); while the latest revision is still
+    /// in work it is that revision's next iteration (`E.3`). Revisions are never renumbered or
+    /// changed, so the history stays complete.
+    pub fn roll_back(&self, number: &str, source: &str, comment: &str) -> Result<Revision> {
+        ensure!(
+            !self.part_dir(number).join("lock.toml").exists(),
+            "part is checked out in a workspace; check it in or remove it from the workspace first"
+        );
+        let source = self.revision(number, source)?;
+        let latest = self.latest_revision(number)?;
+        ensure!(
+            source.id != latest.id,
+            "{number} {} is already the latest revision",
+            source.id
+        );
+        let id = self.roll_back_target(number)?;
+        let destination = self.revision_dir(number, &id);
+        ensure!(!destination.exists(), "{number} {id} already exists");
+        fs::create_dir_all(&destination)?;
+        let from = self.revision_dir(number, &source.id);
+        for file in &source.files {
+            fs::copy(from.join(&file.name), destination.join(&file.name))
+                .with_context(|| format!("copying {} from {}", file.name, source.id))?;
+            set_writable(&destination.join(&file.name), true)?;
+        }
+        let note = format!("Rolled back to {}", source.id);
+        let revision = Revision {
+            id,
+            state: RevisionState::InWork,
+            created: now(),
+            comment: if comment.trim().is_empty() {
+                note.clone()
+            } else {
+                format!("{note}: {}", comment.trim())
+            },
+            files: source.files,
+            bom: source.bom,
+        };
+        write_toml(&destination.join("rev.toml"), &revision)?;
+        self.log_event(
+            number,
+            HistoryAction::RolledBack,
+            &revision.id,
+            "",
+            &format!("{note} (latest was {}): {}", latest.id, comment.trim()),
+            &revision.files,
+        );
+        Ok(revision)
+    }
+
+    /// The id a roll-back of `number` would get: the next letter (`F.1`) after a released or
+    /// obsolete latest revision, the next iteration (`E.3`) of one still in work.
+    pub fn roll_back_target(&self, number: &str) -> Result<String> {
+        let latest = self.latest_revision(number)?;
+        let (major, iteration) = latest.id.split_once('.').context("invalid revision id")?;
+        Ok(if latest.state == RevisionState::InWork {
+            let iteration: u32 = iteration.parse().context("invalid revision iteration")?;
+            format!("{major}.{}", iteration + 1)
+        } else {
+            let next = major.chars().next().context("invalid revision id")? as u8 + 1;
+            ensure!(next <= b'Z', "revision sequence exhausted");
+            format!("{}.1", next as char)
+        })
+    }
+
+    /// [`Project::roll_back`], then the assemblies above the part follow it to the top
+    /// (see [`Project::update_parents`]).
+    pub fn roll_back_with_parents(
+        &self,
+        number: &str,
+        source: &str,
+        comment: &str,
+    ) -> Result<(Revision, Vec<ParentUpdate>)> {
+        let revision = self.roll_back(number, source, comment)?;
+        let parents = self.update_parents(&[number.to_owned()])?;
+        Ok((revision, parents))
+    }
+
     /// The child revisions (number, revision id) a revision uses. An assembly stored in the project
     /// links to exact revision folders (`../../TEL-0001/A.2/model.sc`); children whose link names
     /// no existing revision folder fall back to their latest revision.

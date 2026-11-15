@@ -1836,6 +1836,82 @@ mod tests {
     }
 
     #[test]
+    fn an_older_revision_can_be_rolled_back_and_released_as_the_next_one() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let source = |name: &str, json: &str| -> Result<PathBuf> {
+            let dir = temp.path().join(name);
+            fs::create_dir_all(&dir)?;
+            let path = dir.join("model.sc");
+            write_sc(&path, json)?;
+            Ok(path)
+        };
+        let bolt = project.create_part("Bolt", PartKind::Part, "TEL-0001_bolt", "", &[source("a", r#"{"v":"A"}"#)?])?;
+        let set = project.create_part(
+            "Bolt set",
+            PartKind::Assembly,
+            "TEL-0002_bolt_set",
+            "",
+            &[source(
+                "set",
+                r#"{"links":{"1":{"path":"../../TEL-0001/A.1/model.sc"}},"occurrences":[{"component":1},{"component":1}]}"#,
+            )?],
+        )?;
+        project.release_with_children(&set.number, "A.1")?;
+        // B, C, D and E of the bolt, each with its own model; the bolt set follows each one.
+        for letter in ["B", "C", "D", "E"] {
+            project.revise_with_parents(&bolt.number, letter)?;
+            project.add_files(&bolt.number, &[source(letter, &format!(r#"{{"v":"{letter}"}}"#))?])?;
+            let top = project.latest_revision(&set.number)?;
+            project.release_with_children(&set.number, &top.id)?;
+        }
+        let model_of = |revision: &str| project.revision(&bolt.number, revision).map(|r| r.files);
+        assert_eq!(project.latest_revision(&bolt.number)?.id, "E.1");
+        assert_eq!(project.roll_back_target(&bolt.number)?, "F.1");
+        assert!(project.roll_back(&bolt.number, "E.1", "").is_err(), "E is already the latest");
+
+        // C was better than E: bring it back as F.1, and the bolt set follows.
+        let (rolled, parents) = project.roll_back_with_parents(&bolt.number, "C.1", "C is stronger")?;
+        assert_eq!(rolled.id, "F.1");
+        assert_eq!(rolled.state, RevisionState::InWork);
+        assert_eq!(rolled.files, model_of("C.1")?, "same files and checksums as C.1");
+        assert_eq!(rolled.comment, "Rolled back to C.1: C is stronger");
+        let copied = project.revision_dir(&bolt.number, "F.1").join("model.sc");
+        assert_eq!(fs::read(&copied)?, fs::read(project.revision_dir(&bolt.number, "C.1").join("model.sc"))?);
+        assert!(!fs::metadata(&copied)?.permissions().readonly(), "the new revision is editable");
+        assert_eq!(parents.len(), 1);
+        let set_latest = project.latest_revision(&set.number)?;
+        assert_eq!(parents[0].revision.as_deref(), Some(set_latest.id.as_str()));
+        assert_eq!(
+            project.bom_revisions(&set.number, &set_latest)?,
+            [(bolt.number.clone(), "F.1".to_owned())]
+        );
+        // Older revisions are untouched and the history records the roll-back.
+        assert_eq!(project.revision(&bolt.number, "E.1")?.state, RevisionState::Released);
+        assert!(project
+            .history(&bolt.number)?
+            .iter()
+            .any(|event| event.action == super::super::history::HistoryAction::RolledBack && event.revision == "F.1"));
+
+        // F.1 releases like any other revision, here together with the bolt set above it.
+        project.release_with_children(&set.number, &set_latest.id)?;
+        assert_eq!(project.revision(&bolt.number, "F.1")?.state, RevisionState::Released);
+
+        // While the latest is still in work, a roll-back is its next iteration.
+        project.revise(&bolt.number, "G")?;
+        let again = project.roll_back(&bolt.number, "A.1", "")?;
+        assert_eq!(again.id, "G.2");
+        assert_eq!(again.files, model_of("A.1")?);
+
+        // A checked-out part cannot be rolled back.
+        let workspace = temp.path().join("ws");
+        fs::create_dir_all(&workspace)?;
+        project.lock_workspace(&bolt.number, &workspace)?;
+        assert!(project.roll_back(&bolt.number, "B.1", "").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn assemblies_release_only_with_released_children_or_release_them_all() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;

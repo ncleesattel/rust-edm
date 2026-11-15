@@ -102,6 +102,18 @@ enum Command {
         #[arg(long, default_value = "")]
         comment: String,
     },
+    /// Bring back an older revision as a new one, e.g. C.1 after E becomes F.1
+    RollBack {
+        project: PathBuf,
+        number: String,
+        /// The revision to bring back, e.g. C.1
+        revision: String,
+        #[arg(long, default_value = "")]
+        comment: String,
+        /// Release the new revision straight away (with any unreleased parts below it)
+        #[arg(long)]
+        release: bool,
+    },
     /// Release a revision; assemblies need all their parts released first
     Release {
         project: PathBuf,
@@ -419,6 +431,25 @@ fn run() -> Result<()> {
             let (revision, parents) = Project::open(project)?.revise_with_parents(&number, &comment)?;
             println!("Started {} {}", number, revision.id);
             print_parent_updates(&parents);
+        }
+        Command::RollBack {
+            project,
+            number,
+            revision,
+            comment,
+            release,
+        } => {
+            let project = Project::open(project)?;
+            let (new, parents) = project.roll_back_with_parents(&number, &revision, &comment)?;
+            println!("Rolled back {number} to {revision} as {}", new.id);
+            print_parent_updates(&parents);
+            if release {
+                let outcome = project.release_tree(&number, &new.id, true)?;
+                for (number, revision) in &outcome.released {
+                    println!("Released {} {}", number, revision.id);
+                }
+                print_release_record(&outcome.record);
+            }
         }
         Command::Release {
             project,

@@ -19,6 +19,8 @@ pub enum HistoryAction {
     LockReleased,
     FilesAdded,
     Revised,
+    /// A new revision copied from an older one (`Project::roll_back`).
+    RolledBack,
     /// A new revision made because a part it uses changed (see `Project::update_parents`).
     Updated,
     Released,
@@ -33,6 +35,7 @@ impl HistoryAction {
             Self::LockReleased => "Lock released",
             Self::FilesAdded => "Files added",
             Self::Revised => "Revised",
+            Self::RolledBack => "Rolled back",
             Self::Updated => "Updated parts",
             Self::Released => "Released",
         }
