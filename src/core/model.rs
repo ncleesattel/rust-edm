@@ -50,6 +50,29 @@ pub struct Part {
     pub file_stem: String,
     #[serde(default)]
     pub description: String,
+    /// Set for a part copied from another project (see `core::external`): that project owns it
+    /// and its release states; this project only holds copies of its released revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PartOrigin>,
+}
+
+impl Part {
+    pub fn is_external(&self) -> bool {
+        self.origin.is_some()
+    }
+}
+
+/// Where an external part comes from, and which of its releases this project uses.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartOrigin {
+    /// The source project's folder (canonical path).
+    pub project: String,
+    pub project_name: String,
+    /// The revision in use here, e.g. `B.1`; it is what "latest" means for this part.
+    pub revision: String,
+    /// When the part was first copied (RFC 3339).
+    #[serde(default)]
+    pub imported: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

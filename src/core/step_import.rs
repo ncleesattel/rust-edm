@@ -22,12 +22,16 @@ use super::{
 pub struct ImportOptions {
     /// Merge products that are identical copies (`Wippe_Assy`, `Wippe_Assy_1`, …) into one part.
     pub merge_identical: bool,
+    /// Import only this product (an index into [`StepStructure::nodes`], as read with the same
+    /// `merge_identical`) and what is below it, e.g. one sub-assembly; `None` imports everything.
+    pub root: Option<usize>,
 }
 
 impl Default for ImportOptions {
     fn default() -> Self {
         Self {
             merge_identical: true,
+            root: None,
         }
     }
 }
@@ -41,9 +45,19 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
-/// Reads the structure of a STEP file without importing anything.
+/// Reads the structure of a STEP file without importing anything (the whole file; see
+/// [`selected_structure`] for the part `options.root` selects).
 pub fn read_structure(step: impl AsRef<Path>, options: &ImportOptions) -> Result<StepStructure> {
     StepFile::read(step)?.structure(options.merge_identical)
+}
+
+/// The part of `structure` an import with `options` creates: everything, or only the subtree of
+/// `options.root`.
+pub fn selected_structure(structure: &StepStructure, options: &ImportOptions) -> Result<StepStructure> {
+    match options.root {
+        Some(root) => structure.subtree(root),
+        None => Ok(structure.clone()),
+    }
 }
 
 /// Imports a STEP assembly. `progress` is told about each part before it is made
@@ -57,7 +71,7 @@ pub fn import_step(
 ) -> Result<ImportReport> {
     let step = step.as_ref();
     let file = StepFile::read(step)?;
-    let structure = file.structure(options.merge_identical)?;
+    let structure = selected_structure(&file.structure(options.merge_identical)?, options)?;
     let staging = tempfile::Builder::new()
         .prefix("rust-edm-step-import-")
         .tempdir()
@@ -332,6 +346,32 @@ if "--save" in args:
         let model = revision.files.iter().find(|file| file.name == "model.sc").unwrap();
         assert_eq!(model.sha256, Project::hash_file(&top_model)?, "hash follows the link rewrite");
         assert!(revision.files.iter().any(|file| file.name == "iso.png"));
+        Ok(())
+    }
+
+    #[test]
+    fn imports_only_the_chosen_subassembly() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let Some((project, step)) = fake_project(temp.path(), false)? else {
+            return Ok(());
+        };
+        let structure = read_structure(&step, &ImportOptions::default())?;
+        let sub = structure.find("sub").expect("Sub is in the sample");
+        let options = ImportOptions {
+            root: Some(sub),
+            ..ImportOptions::default()
+        };
+        let selected = selected_structure(&structure, &options)?;
+        assert_eq!((selected.part_count(), selected.assembly_count()), (1, 1));
+        let report = import_step(&project, &step, &options, |_, _, _| {})?;
+        let names: Vec<&str> = report.created.iter().map(|part| part.name.as_str()).collect();
+        assert_eq!(names, ["Bolt", "Sub"]);
+        assert_eq!(report.top, ["TEL-0002"]);
+        assert_eq!(
+            project.revision("TEL-0002", "A.1")?.bom,
+            [BomEntry { number: "TEL-0001".to_owned(), qty: 1 }]
+        );
+        assert!(structure.subtree(99).is_err());
         Ok(())
     }
 

@@ -10,6 +10,7 @@ use eframe::egui;
 use rust_edm::core::{
     BomEntry, ParentUpdate, Part, PartKind, Project, ProjectConfig, ReleaseItem, ReleaseOutcome,
     Revision, RevisionState,
+    external,
     history::local_time,
     release::{self, SignatureCheck, VerifyReport},
     solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
@@ -34,6 +35,7 @@ enum Tab {
     Files,
     History,
     Bom,
+    WhereUsed,
     Viewer,
 }
 
@@ -78,6 +80,12 @@ enum Action {
     ReleaseForm,
     Verify,
     ProjectSettings,
+    /// Use a released part or assembly of another project.
+    UseFromProject,
+    /// Choose another release of a part from another project.
+    SwitchRelease,
+    /// Let copies from other projects follow the release states there.
+    SyncExternal,
 }
 
 #[derive(Clone)]
@@ -143,6 +151,92 @@ struct Enabled {
     bom: bool,
     /// The revision shown for the selected part is released.
     released: bool,
+    /// The selected part comes from another project.
+    external: bool,
+}
+
+/// A part of another project offered by the "Use from project" window.
+struct UseFromRow {
+    number: String,
+    name: String,
+    kind: PartKind,
+    /// Its released revisions, oldest first.
+    releases: Vec<String>,
+    /// Already used in this project (copied before).
+    used: bool,
+}
+
+/// Picks a released part or assembly of another project to use in this one.
+struct UseFromDialog {
+    source: Option<PathBuf>,
+    source_name: String,
+    rows: Vec<UseFromRow>,
+    filter: String,
+    chosen: Option<String>,
+    revision: String,
+    /// Other known projects, offered in the project list.
+    known: Vec<(PathBuf, String)>,
+    error: Option<String>,
+}
+
+impl UseFromDialog {
+    fn load(&mut self, source: PathBuf, here: &Project) {
+        self.chosen = None;
+        self.revision.clear();
+        self.rows.clear();
+        self.error = None;
+        let loaded = (|| -> Result<(String, Vec<UseFromRow>)> {
+            let other = Project::open(&source)?;
+            let same = other.root().canonicalize()? == here.root().canonicalize()?;
+            anyhow::ensure!(!same, "that is the project that is open; choose another one");
+            let mut rows = Vec::new();
+            for part in other.list_parts()? {
+                if part.is_external() {
+                    // Use it from the project it comes from.
+                    continue;
+                }
+                let releases: Vec<String> = external::released_revisions(&other, &part.number)?
+                    .into_iter()
+                    .map(|revision| revision.id)
+                    .collect();
+                if releases.is_empty() {
+                    continue;
+                }
+                rows.push(UseFromRow {
+                    used: here.is_external(&part.number),
+                    number: part.number,
+                    name: part.name,
+                    kind: part.kind,
+                    releases,
+                });
+            }
+            // Assemblies first: they are what is usually brought in.
+            rows.sort_by(|a, b| (a.kind != PartKind::Assembly, &a.number).cmp(&(b.kind != PartKind::Assembly, &b.number)));
+            Ok((other.config.name.clone(), rows))
+        })();
+        match loaded {
+            Ok((name, rows)) => {
+                self.source_name = name;
+                self.rows = rows;
+                self.source = Some(source);
+            }
+            Err(error) => {
+                self.source = None;
+                self.source_name.clear();
+                self.error = Some(format!("{error:#}"));
+            }
+        }
+    }
+}
+
+/// Chooses which release of a part from another project is used here.
+struct SwitchReleaseDialog {
+    number: String,
+    title: String,
+    source_name: String,
+    releases: Vec<external::ExternalRelease>,
+    chosen: String,
+    error: Option<String>,
 }
 
 /// Project settings that matter for releases: the recorded user name and the signing key.
@@ -165,6 +259,8 @@ struct StepImportDialog {
     path: PathBuf,
     merge_identical: bool,
     structure: Result<StepStructure, String>,
+    /// Import only this node of `structure` and what is below it; `None` imports the whole file.
+    root: Option<usize>,
     running: Option<mpsc::Receiver<ImportMessage>>,
     progress: (usize, usize, String),
     error: Option<String>,
@@ -176,6 +272,7 @@ impl StepImportDialog {
             path,
             merge_identical: true,
             structure: Err(String::new()),
+            root: None,
             running: None,
             progress: (0, 0, String::new()),
             error: None,
@@ -187,8 +284,18 @@ impl StepImportDialog {
     fn read(&mut self) {
         let options = ImportOptions {
             merge_identical: self.merge_identical,
+            root: None,
+        };
+        // Node indices change with merging, so a chosen sub-assembly is chosen again by name.
+        let chosen = match (&self.structure, self.root) {
+            (Ok(structure), Some(root)) => structure.nodes.get(root).map(|node| node.name.clone()),
+            _ => None,
         };
         self.structure = read_structure(&self.path, &options).map_err(|error| format!("{error:#}"));
+        self.root = match (&self.structure, chosen) {
+            (Ok(structure), Some(name)) => structure.find(&name),
+            _ => None,
+        };
     }
 }
 
@@ -277,6 +384,10 @@ pub struct EdmApp {
     removal: Option<RemovalDialog>,
     release: Option<ReleaseDialog>,
     roll_back: Option<RollBackDialog>,
+    use_from: Option<UseFromDialog>,
+    switch_release: Option<SwitchReleaseDialog>,
+    /// Where-used report of a part, kept until the next reload.
+    where_used: Option<(String, Result<Vec<external::WhereUsedLine>, String>)>,
     step_import: Option<StepImportDialog>,
     status_rows: Option<Vec<(String, bool)>>,
     settings: Option<SettingsDialog>,
@@ -331,6 +442,9 @@ impl EdmApp {
             removal: None,
             release: None,
             roll_back: None,
+            use_from: None,
+            switch_release: None,
+            where_used: None,
             step_import: None,
             status_rows: None,
             settings: None,
@@ -353,6 +467,10 @@ impl EdmApp {
                     self.workspace = None;
                     self.configuration = "latest".to_owned();
                     self.message = format!("Opened {}", path.display());
+                    external::remember_project(&path);
+                    if let Some(note) = self.sync_external() {
+                        self.message = format!("{}. {note}", self.message);
+                    }
                 }
                 self.reload();
                 if self.workspace.is_none() {
@@ -374,6 +492,7 @@ impl EdmApp {
     fn reload(&mut self) {
         self.image_path = None;
         self.image = None;
+        self.where_used = None;
         self.shown_configuration = self.configuration.clone();
         let Some(project) = &self.project else {
             return;
@@ -569,7 +688,8 @@ impl EdmApp {
                 .shown
                 .as_ref()
                 .is_some_and(|revision| revision.state == RevisionState::Released);
-            if let Some(latest) = &row.latest {
+            enabled.external = row.part.is_external();
+            if let Some(latest) = row.latest.as_ref().filter(|_| !enabled.external) {
                 enabled.in_work = latest.state == RevisionState::InWork && row.lock.is_none();
                 enabled.revisable = latest.state != RevisionState::InWork && row.lock.is_none();
                 enabled.rollable = latest.id != "A.1" && row.lock.is_none();
@@ -698,8 +818,12 @@ impl EdmApp {
                 }
             }
             Action::Refresh => {
+                let note = self.sync_external();
                 self.reload();
-                self.message = "Refreshed".to_owned();
+                self.message = match note {
+                    Some(note) => format!("Refreshed. {note}"),
+                    None => "Refreshed".to_owned(),
+                };
             }
             Action::SaveBaseline => self.baseline_name = Some(String::new()),
             Action::NewPart => self.new_part_open = true,
@@ -861,6 +985,54 @@ impl EdmApp {
                 }
             }
             Action::ReleaseForm => self.open_release_form(),
+            Action::UseFromProject => {
+                let Some(project) = &self.project else {
+                    return;
+                };
+                let here = project.root().canonicalize().unwrap_or_else(|_| project.root().to_path_buf());
+                let known = external::known_projects()
+                    .into_iter()
+                    .filter(|path| path.canonicalize().map_or(true, |path| path != here))
+                    .filter_map(|path| Project::open(&path).ok().map(|other| (path, other.config.name)))
+                    .collect();
+                self.use_from = Some(UseFromDialog {
+                    source: None,
+                    source_name: String::new(),
+                    rows: Vec::new(),
+                    filter: String::new(),
+                    chosen: None,
+                    revision: String::new(),
+                    known,
+                    error: None,
+                });
+            }
+            Action::SwitchRelease => {
+                let (Some(project), Some(number)) = (&self.project, number) else {
+                    return;
+                };
+                let prepared = (|| -> Result<SwitchReleaseDialog> {
+                    let part = project.part(&number)?;
+                    let origin = part.origin.clone().context("the part belongs to this project")?;
+                    let releases = external::available_releases(project, &number)?;
+                    Ok(SwitchReleaseDialog {
+                        title: format!("{number} {}", part.name),
+                        number: number.clone(),
+                        source_name: origin.project_name,
+                        chosen: origin.revision,
+                        releases,
+                        error: None,
+                    })
+                })();
+                match prepared {
+                    Ok(dialog) => self.switch_release = Some(dialog),
+                    Err(error) => self.message = format!("Could not list the releases: {error:#}"),
+                }
+            }
+            Action::SyncExternal => {
+                let note = self.sync_external();
+                self.reload();
+                self.message = note.unwrap_or_else(|| "Parts from other projects are up to date".to_owned());
+            }
             Action::Verify => {
                 let (Some(project), Some(row)) = (&self.project, self.selected_row()) else {
                     return;
@@ -1120,6 +1292,20 @@ impl EdmApp {
                         Action::UpdateParts,
                     );
                 });
+                ribbon::group(ui, "Other projects", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::ExternalProject, "Use from project", on.project, "Use a released part or assembly of another project here; that project keeps owning it and its releases"),
+                        Action::UseFromProject,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::SwitchRelease, "Switch release", on.external, "Use another release of the selected part from another project; the assemblies here follow"),
+                        Action::SwitchRelease,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Refresh, "Sync states", on.project, "Let the parts from other projects follow the release states there (e.g. made obsolete) and look for newer releases"),
+                        Action::SyncExternal,
+                    );
+                });
                 ribbon::group(ui, "Remove", |ui| {
                     push(
                         ribbon::large_button(ui, Icon::Delete, "Delete", on.part, "Delete the part or assembly from the project (moved to the deleted folder)"),
@@ -1325,6 +1511,7 @@ impl EdmApp {
                 ("Files", Tab::Files),
                 ("History", Tab::History),
                 ("BOM", Tab::Bom),
+                ("Where used", Tab::WhereUsed),
                 ("Viewer", Tab::Viewer),
             ] {
                 if ui.selectable_label(self.tab == tab, title).clicked() {
@@ -1383,6 +1570,25 @@ impl EdmApp {
                     ] {
                         ui.label(egui::RichText::new(label).strong());
                         ui.label(value);
+                        ui.end_row();
+                    }
+                    if let Some(origin) = &part.origin {
+                        ui.label(egui::RichText::new("From project").strong());
+                        ui.horizontal(|ui| {
+                            ui.add(Icon::ExternalProject.image(16.0));
+                            ui.label(format!("{} ({})", origin.project_name, origin.project));
+                        });
+                        ui.end_row();
+                        ui.label(egui::RichText::new("Release in use").strong());
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} — its release state is set by {}", origin.revision, origin.project_name));
+                            if ui
+                                .add(egui::Button::image_and_text(Icon::SwitchRelease.image(16.0), "Switch release…"))
+                                .clicked()
+                            {
+                                actions.push(Action::SwitchRelease);
+                            }
+                        });
                         ui.end_row();
                     }
                 });
@@ -1534,6 +1740,78 @@ impl EdmApp {
                     self.image = None;
                 }
             }
+            Tab::WhereUsed => {
+                if self.where_used.as_ref().is_none_or(|(number, _)| number != &part.number) {
+                    let report = external::where_used_report(&project, &part.number, &external::known_projects())
+                        .map_err(|error| format!("{error:#}"));
+                    self.where_used = Some((part.number.clone(), report));
+                }
+                let here = project.root().canonicalize().unwrap_or_else(|_| project.root().to_path_buf());
+                let mut select = None;
+                match self.where_used.as_ref().map(|(_, report)| report) {
+                    Some(Err(error)) => {
+                        ui.label(format!("Could not search: {error}"));
+                    }
+                    Some(Ok(lines)) if lines.is_empty() => {
+                        ui.label("No assembly uses this part, here or in the other known projects.");
+                    }
+                    Some(Ok(lines)) => {
+                        ui.label(
+                            egui::RichText::new(
+                                "Assemblies using this part at every level, here and in the other projects opened on this computer. Faded: only older revisions use it.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                            egui::Grid::new("where-used").num_columns(3).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                                for line in lines {
+                                    let in_this_project = line.project.canonicalize().is_ok_and(|path| path == here);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(18.0 * line.level as f32);
+                                        if line.copy {
+                                            ui.add(Icon::ExternalProject.image(16.0));
+                                            ui.label(egui::RichText::new(&line.project_name).strong())
+                                                .on_hover_text(line.project.display().to_string());
+                                        } else {
+                                            ui.add(Icon::Assembly.image(16.0));
+                                        }
+                                        let mut text = egui::RichText::new(format!("{}  {}", line.number, line.name));
+                                        if !line.latest {
+                                            text = text.weak();
+                                        }
+                                        if in_this_project && !line.copy {
+                                            if ui.link(text).on_hover_text("Select it").clicked() {
+                                                select = Some(line.number.clone());
+                                            }
+                                        } else {
+                                            ui.label(text);
+                                        }
+                                    });
+                                    ui.label(if line.copy {
+                                        if line.revisions.is_empty() {
+                                            "original".to_owned()
+                                        } else {
+                                            format!("copy, uses {}", line.revisions.join(", "))
+                                        }
+                                    } else {
+                                        line.revisions.join(", ")
+                                    });
+                                    ui.label(egui::RichText::new(&line.project_name).weak());
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    }
+                    None => {}
+                }
+                if let Some(number) = select {
+                    self.selected = Some(number);
+                    self.image_path = None;
+                    self.image = None;
+                }
+            }
             Tab::Viewer => {
                 let mesh = revision_dir.join("model.3mf");
                 let has_mesh = mesh.is_file();
@@ -1570,6 +1848,8 @@ impl EdmApp {
         self.removal_dialog(context);
         self.release_dialog(context);
         self.roll_back_dialog(context);
+        self.use_from_dialog(context);
+        self.switch_release_dialog(context);
         self.status_window(context);
         self.settings_dialog(context);
         self.verify_window(context);
@@ -1827,6 +2107,286 @@ impl EdmApp {
                 self.message = format!("Could not release: {error:#}");
                 dialog.error = Some(format!("{error:#}"));
                 self.release = Some(dialog);
+            }
+        }
+    }
+
+    /// Lets copies from other projects follow the release states there; returns a note for the
+    /// status line when something changed or a newer release is available.
+    fn sync_external(&mut self) -> Option<String> {
+        let project = self.project.as_ref()?;
+        let mut notes = Vec::new();
+        match external::sync_states(project) {
+            Ok((changes, unreachable)) => {
+                if !changes.is_empty() {
+                    notes.push(format!(
+                        "Release states from other projects: {}",
+                        changes
+                            .iter()
+                            .map(|(number, revision, state)| format!("{number} {revision} {state:?}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                if !unreachable.is_empty() {
+                    notes.push(format!("Could not open {}", unreachable.join(", ")));
+                }
+            }
+            Err(error) => notes.push(format!("Could not check the parts from other projects: {error:#}")),
+        }
+        if let Ok(newer) = external::newer_releases(project) {
+            if !newer.is_empty() {
+                notes.push(format!(
+                    "Newer releases available: {} (Part tab → Switch release)",
+                    newer
+                        .iter()
+                        .map(|(number, in_use, newest)| format!("{number} {newest} (using {in_use})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        (!notes.is_empty()).then(|| notes.join(". "))
+    }
+
+    fn use_from_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.use_from.take() else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut load: Option<PathBuf> = None;
+        let warning = egui::Color32::from_rgb(198, 40, 40);
+        egui::Window::new("Use from another project")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(600.0)
+            .show(context, |ui| {
+                ui.label("The released tree of the chosen part or assembly is copied into this project, read-only. Its own project keeps owning it: its releases and their states come from there, and you can switch to another release later.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Project");
+                    let selected = if dialog.source_name.is_empty() {
+                        "choose a project".to_owned()
+                    } else {
+                        dialog.source_name.clone()
+                    };
+                    egui::ComboBox::from_id_salt("use-from-project")
+                        .width(260.0)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for (path, name) in &dialog.known {
+                                if ui
+                                    .selectable_label(dialog.source.as_ref() == Some(path), name)
+                                    .on_hover_text(path.display().to_string())
+                                    .clicked()
+                                {
+                                    load = Some(path.clone());
+                                }
+                            }
+                        });
+                    if ui.add(egui::Button::image_and_text(Icon::ProjectOpen.image(16.0), "Browse…")).clicked() {
+                        load = rfd::FileDialog::new().set_title("Choose another EDM project folder").pick_folder();
+                    }
+                });
+                if let Some(source) = &dialog.source {
+                    ui.label(egui::RichText::new(source.display().to_string()).small().weak());
+                }
+                if dialog.source.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.label("Filter");
+                        ui.text_edit_singleline(&mut dialog.filter);
+                    });
+                    let filter = dialog.filter.to_lowercase();
+                    egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                        if dialog.rows.is_empty() {
+                            ui.label("This project has no released parts or assemblies yet.");
+                        }
+                        for row in &dialog.rows {
+                            if !filter.is_empty()
+                                && !row.number.to_lowercase().contains(&filter)
+                                && !row.name.to_lowercase().contains(&filter)
+                            {
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                let icon = if row.kind == PartKind::Assembly { Icon::Assembly } else { Icon::Part };
+                                ui.add(icon.image(16.0));
+                                let chosen = dialog.chosen.as_ref() == Some(&row.number);
+                                let mut text = format!("{}  {}", row.number, row.name);
+                                if row.used {
+                                    text.push_str("  (used here)");
+                                }
+                                if ui.selectable_label(chosen, text).clicked() {
+                                    dialog.chosen = Some(row.number.clone());
+                                    dialog.revision = row.releases.last().cloned().unwrap_or_default();
+                                }
+                                ui.label(
+                                    egui::RichText::new(
+                                        row.releases.iter().map(|id| revision_letter(id)).collect::<Vec<_>>().join(" "),
+                                    )
+                                    .weak(),
+                                );
+                            });
+                        }
+                    });
+                    if let Some(row) = dialog.chosen.as_ref().and_then(|number| dialog.rows.iter().find(|row| &row.number == number)) {
+                        ui.horizontal(|ui| {
+                            ui.label("Release");
+                            egui::ComboBox::from_id_salt("use-from-release")
+                                .selected_text(format!("Release {} ({})", revision_letter(&dialog.revision), dialog.revision))
+                                .show_ui(ui, |ui| {
+                                    for id in row.releases.iter().rev() {
+                                        ui.selectable_value(&mut dialog.revision, id.clone(), format!("Release {} ({id})", revision_letter(id)));
+                                    }
+                                });
+                        });
+                    }
+                }
+                if let Some(error) = &dialog.error {
+                    ui.label(egui::RichText::new(error).color(warning));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let ready = dialog.chosen.is_some() && !dialog.revision.is_empty();
+                    let label = match &dialog.chosen {
+                        Some(number) => format!("Use {number} {}", dialog.revision),
+                        None => "Use".to_owned(),
+                    };
+                    if ui
+                        .add_enabled(ready, egui::Button::image_and_text(Icon::ExternalProject.image(18.0), label))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if let Some(path) = load {
+            dialog.load(path, &project);
+            self.use_from = Some(dialog);
+            return;
+        }
+        if !confirm {
+            self.use_from = Some(dialog);
+            return;
+        }
+        let (Some(source), Some(number)) = (dialog.source.clone(), dialog.chosen.clone()) else {
+            self.use_from = Some(dialog);
+            return;
+        };
+        match external::import_from_project(&project, &source, &number, Some(&dialog.revision)) {
+            Ok(outcome) => {
+                external::remember_project(&source);
+                let (top, revision) = &outcome.top;
+                self.message = format!(
+                    "Using {top} {revision} from {}: {} revision(s) copied{}",
+                    dialog.source_name,
+                    outcome.copied.len(),
+                    parent_updates_text(&outcome.parents)
+                );
+                self.selected = Some(top.clone());
+                self.reload();
+            }
+            Err(error) => {
+                self.message = format!("Could not use {number}: {error:#}");
+                dialog.error = Some(format!("{error:#}"));
+                self.use_from = Some(dialog);
+            }
+        }
+    }
+
+    fn switch_release_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.switch_release.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let warning = egui::Color32::from_rgb(198, 40, 40);
+        egui::Window::new("Switch release")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(context, |ui| {
+                ui.label(egui::RichText::new(&dialog.title).strong());
+                ui.label(format!(
+                    "Comes from project {}, which releases it. Choose the release to use here; the assemblies of this project that use it get new revisions linking to it, up to the top. Their released revisions stay as they are.",
+                    dialog.source_name
+                ));
+                ui.add_space(6.0);
+                egui::Grid::new("switch-release").num_columns(4).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                    for release in &dialog.releases {
+                        let usable = release.state == RevisionState::Released;
+                        ui.add_enabled_ui(usable, |ui| {
+                            ui.radio_value(&mut dialog.chosen, release.revision.clone(), release.label());
+                        });
+                        ui.label(format!("{:?}", release.state));
+                        ui.label(if release.in_use {
+                            "in use"
+                        } else if release.copied {
+                            "copied"
+                        } else {
+                            ""
+                        });
+                        ui.label(egui::RichText::new(&release.comment).weak());
+                        ui.end_row();
+                    }
+                });
+                if let Some(error) = &dialog.error {
+                    ui.label(egui::RichText::new(error).color(warning));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let in_use = dialog.releases.iter().any(|r| r.in_use && r.revision == dialog.chosen);
+                    if ui
+                        .add_enabled(
+                            !in_use,
+                            egui::Button::image_and_text(Icon::SwitchRelease.image(18.0), format!("Use {}", dialog.chosen)),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !confirm {
+            self.switch_release = Some(dialog);
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        match external::use_release(project, &dialog.number, &dialog.chosen) {
+            Ok(outcome) => {
+                self.message = format!(
+                    "{} now uses {} ({} revision(s) copied){}",
+                    dialog.number,
+                    outcome.top.1,
+                    outcome.copied.len(),
+                    parent_updates_text(&outcome.parents)
+                );
+                self.reload();
+            }
+            Err(error) => {
+                self.message = format!("Could not switch the release: {error:#}");
+                dialog.error = Some(format!("{error:#}"));
+                self.switch_release = Some(dialog);
             }
         }
     }
@@ -2225,19 +2785,60 @@ impl EdmApp {
                             .as_ref()
                             .and_then(|project| project.next_part_number().ok())
                             .unwrap_or_default();
+                        let selected = dialog.root.and_then(|root| structure.subtree(root).ok());
+                        let counted = selected.as_ref().unwrap_or(structure);
+                        // Nodes in the chosen subtree; the others are shown faded.
+                        let mut inside = BTreeSet::new();
+                        if let Some(root) = dialog.root {
+                            let mut stack = vec![root];
+                            while let Some(node) = stack.pop() {
+                                if inside.insert(node) {
+                                    stack.extend(structure.nodes[node].children.iter().map(|child| child.node));
+                                }
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(!running, |ui| {
+                                ui.label("Import");
+                                if ui.radio(dialog.root.is_none(), "the whole file").clicked() {
+                                    dialog.root = None;
+                                }
+                                let label = match dialog.root {
+                                    Some(root) => format!("only {}", structure.nodes[root].name),
+                                    None => "only a sub-assembly (click one below)".to_owned(),
+                                };
+                                let _ = ui.radio(dialog.root.is_some(), label);
+                            });
+                        });
                         ui.label(format!(
                             "{} part(s) and {} assembly(ies) will be created as revision A.1, numbered from {next}",
-                            structure.part_count(),
-                            structure.assembly_count()
+                            counted.part_count(),
+                            counted.assembly_count()
                         ));
                         egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-                            for (level, node, qty) in structure.outline() {
-                                let node = &structure.nodes[node];
+                            for (level, index, qty) in structure.outline() {
+                                let node = &structure.nodes[index];
+                                let included = dialog.root.is_none() || inside.contains(&index);
                                 ui.horizontal(|ui| {
                                     ui.add_space(18.0 * level as f32);
                                     let icon = if node.is_assembly() { Icon::Assembly } else { Icon::Part };
                                     ui.add(icon.image(16.0));
-                                    ui.label(&node.name);
+                                    let text = if included {
+                                        egui::RichText::new(&node.name)
+                                    } else {
+                                        egui::RichText::new(&node.name).weak()
+                                    };
+                                    if node.is_assembly() && !running {
+                                        if ui
+                                            .selectable_label(dialog.root == Some(index), text)
+                                            .on_hover_text("Import only this sub-assembly and its parts; click again for the whole file")
+                                            .clicked()
+                                        {
+                                            dialog.root = if dialog.root == Some(index) { None } else { Some(index) };
+                                        }
+                                    } else {
+                                        ui.label(text);
+                                    }
                                     if qty > 1 {
                                         ui.label(egui::RichText::new(format!("×{qty}")).weak());
                                     }
@@ -2285,6 +2886,7 @@ impl EdmApp {
                 let path = dialog.path.clone();
                 let options = ImportOptions {
                     merge_identical: dialog.merge_identical,
+                    root: dialog.root,
                 };
                 let repaint = context.clone();
                 std::thread::spawn(move || {
@@ -2996,6 +3598,12 @@ fn part_row(
         ui.add(Icon::Locked.image(14.0))
             .on_hover_text(format!("Checked out to {}", lock.display()));
     }
+    if let Some(origin) = &row.part.origin {
+        ui.add(Icon::ExternalProject.image(14.0)).on_hover_text(format!(
+            "From project {}; release {} in use",
+            origin.project_name, origin.revision
+        ));
+    }
     if response.clicked() || response.secondary_clicked() {
         *clicked = Some(row.part.number.clone());
     }
@@ -3004,14 +3612,16 @@ fn part_row(
         actions.push(Action::OpenInSolidCraft);
     }
     response.context_menu(|ui| {
+        let own = !row.part.is_external();
         let items = [
             (Icon::OpenSolidCraft, "Open in SolidCraft", Action::OpenInSolidCraft, true),
+            (Icon::SwitchRelease, "Switch release…", Action::SwitchRelease, !own),
             (Icon::CheckOut, "Check out", Action::CheckOut, row.lock.is_none()),
             (Icon::AddToWorkspace, "Add to workspace", Action::AddToWorkspace, true),
             (Icon::AssemblyNew, "New assembly with this part", Action::NewAssembly, true),
-            (Icon::Revise, "Revise", Action::Revise, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state != RevisionState::InWork)),
-            (Icon::RollBack, "Roll back…", Action::RollBack(None), row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.id != "A.1")),
-            (Icon::Release, "Release", Action::Release, row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state == RevisionState::InWork)),
+            (Icon::Revise, "Revise", Action::Revise, own && row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state != RevisionState::InWork)),
+            (Icon::RollBack, "Roll back…", Action::RollBack(None), own && row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.id != "A.1")),
+            (Icon::Release, "Release", Action::Release, own && row.lock.is_none() && row.latest.as_ref().is_some_and(|r| r.state == RevisionState::InWork)),
             (Icon::RemoveFromWorkspace, "Remove from workspace", Action::RemoveFromWorkspace, view.workspace_parts.contains(&row.part.number)),
             (Icon::Delete, "Delete…", Action::Delete, true),
         ];
@@ -3043,6 +3653,7 @@ mod tests {
                 kind,
                 file_stem: number.to_owned(),
                 description: String::new(),
+                origin: None,
             },
             latest: None,
             shown: None,

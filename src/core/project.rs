@@ -234,6 +234,7 @@ impl Project {
             kind,
             file_stem: file_stem.to_owned(),
             description: description.to_owned(),
+            origin: None,
         };
         let part_dir = self.part_dir(&number);
         fs::create_dir_all(&part_dir)?;
@@ -244,6 +245,28 @@ impl Project {
     pub fn part(&self, number: &str) -> Result<Part> {
         self.check_number(number)?;
         read_toml(&self.part_dir(number).join("part.toml"))
+    }
+
+    /// Where an external part comes from (`None` for this project's own parts).
+    pub fn origin(&self, number: &str) -> Option<super::model::PartOrigin> {
+        self.part(number).ok()?.origin
+    }
+
+    pub fn is_external(&self, number: &str) -> bool {
+        self.origin(number).is_some()
+    }
+
+    /// Refuses changes to a part copied from another project: that project owns its revisions
+    /// and release states.
+    fn ensure_own(&self, number: &str) -> Result<()> {
+        if let Some(origin) = self.origin(number) {
+            anyhow::bail!(
+                "{number} comes from project {} ({}); change it there, then choose its new release here",
+                origin.project_name,
+                origin.project
+            );
+        }
+        Ok(())
     }
 
     /// The name recorded in the history log and on release forms.
@@ -346,7 +369,13 @@ impl Project {
             .bom)
     }
 
+    /// The newest revision; for an external part the release chosen for use in this project.
     pub fn latest_revision(&self, number: &str) -> Result<Revision> {
+        if let Some(origin) = self.origin(number) {
+            if let Ok(revision) = self.revision(number, &origin.revision) {
+                return Ok(revision);
+            }
+        }
         self.revisions(number)?
             .into_iter()
             .last()
@@ -354,6 +383,7 @@ impl Project {
     }
 
     pub fn add_files(&self, number: &str, sources: &[PathBuf]) -> Result<Revision> {
+        self.ensure_own(number)?;
         ensure!(
             !self.part_dir(number).join("lock.toml").exists(),
             "part is checked out in a workspace"
@@ -414,6 +444,7 @@ impl Project {
         bom: Vec<super::model::BomEntry>,
         update: Option<&str>,
     ) -> Result<Revision> {
+        self.ensure_own(number)?;
         let previous = self.revisions(number)?.into_iter().last();
         let mut files = BTreeMap::new();
         let id = if let Some(previous) = previous {
@@ -483,6 +514,7 @@ impl Project {
     }
 
     pub fn revise(&self, number: &str, comment: &str) -> Result<Revision> {
+        self.ensure_own(number)?;
         ensure!(
             !self.part_dir(number).join("lock.toml").exists(),
             "part is checked out in a workspace"
@@ -537,6 +569,7 @@ impl Project {
     /// in work it is that revision's next iteration (`E.3`). Revisions are never renumbered or
     /// changed, so the history stays complete.
     pub fn roll_back(&self, number: &str, source: &str, comment: &str) -> Result<Revision> {
+        self.ensure_own(number)?;
         ensure!(
             !self.part_dir(number).join("lock.toml").exists(),
             "part is checked out in a workspace; check it in or remove it from the workspace first"
@@ -781,6 +814,7 @@ impl Project {
     }
 
     fn check_releasable(&self, number: &str, revision_id: &str) -> Result<()> {
+        self.ensure_own(number)?;
         ensure!(
             !self.part_dir(number).join("lock.toml").exists(),
             "part is checked out in a workspace"
@@ -918,6 +952,14 @@ impl Project {
                 revision: None,
                 problem: None,
             };
+            if let Some(origin) = self.origin(&number) {
+                update.problem = Some(format!(
+                    "{number} {} comes from project {}; it uses other parts than the releases chosen here",
+                    revision.id, origin.project_name
+                ));
+                updates.push(update);
+                continue;
+            }
             if self.part_dir(&number).join("lock.toml").exists() {
                 update.problem = Some(format!(
                     "{number} {} is checked out; check it in to use the latest parts",
@@ -1000,8 +1042,13 @@ impl Project {
         write_toml(&revision_dir.join("rev.toml"), &current)
     }
 
+    /// Locks a part for editing in `workspace`. External parts are never locked: they can be
+    /// used in a workspace but not changed.
     pub fn lock_workspace(&self, number: &str, workspace: &Path) -> Result<()> {
         self.check_number(number)?;
+        if self.is_external(number) {
+            return Ok(());
+        }
         let workspace = workspace.canonicalize()?.to_string_lossy().into_owned();
         let path = self.part_dir(number).join("lock.toml");
         if path.exists() {
@@ -1220,6 +1267,7 @@ impl Project {
     /// part revisions: reloads its linked parts, makes the 3MF and PNG again and updates the
     /// checksums. Released revisions are never changed; revise them instead.
     pub fn refresh_assembly(&self, number: &str, revision_id: &str) -> Result<Option<String>> {
+        self.ensure_own(number)?;
         let mut revision = self.revision(number, revision_id)?;
         ensure!(
             revision.state == RevisionState::InWork,
@@ -1289,7 +1337,7 @@ impl Project {
         let mut refreshed = Vec::new();
         for number in order {
             let revision = self.latest_revision(&number)?;
-            if revision.state != RevisionState::InWork {
+            if revision.state != RevisionState::InWork || self.is_external(&number) {
                 continue;
             }
             let problem = self.refresh_assembly(&number, &revision.id)?;

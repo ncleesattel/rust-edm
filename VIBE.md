@@ -35,7 +35,8 @@ src/core/scfile.rs                  # Read/write SolidCraft .sc files (zip with 
 src/core/solidcraft.rs              # Call solidcraft-cli, detect SolidCraft desktop app, open files
 src/core/threemf.rs                 # Parse 3MF files (zip with XML) into Mesh (vertices + triangles)
 src/core/stepfile.rs                # Minimal STEP (ISO 10303-21) reader: product tree, placements, per-part extraction
-src/core/step_import.rs             # Import a STEP assembly into the project via solidcraft-cli
+src/core/step_import.rs             # Import a STEP assembly (or one sub-assembly of it) into the project via solidcraft-cli
+src/core/external.rs                # Parts from other projects: copy released trees, switch releases, sync states, where-used, known projects
 src/core/demo.rs                    # Create telescope demo parts via solidcraft-cli scripts
 
 src/gui/mod.rs                      # Re-exports app, ribbon, viewer
@@ -68,7 +69,8 @@ All types are `serde`-serializable and stored as TOML.
 | Type | Purpose |
 |---|---|
 | `ProjectConfig` | Project name, part-number prefix (e.g. "TEL"), digit count (e.g. 4), `solidcraft_cli` path, `solidcraft_app` path |
-| `Part` | `number` (e.g. "TEL-0001"), `name`, `kind` (Part/Assembly), `file_stem` (e.g. "TEL-0001_tube"), `description` |
+| `Part` | `number` (e.g. "TEL-0001"), `name`, `kind` (Part/Assembly), `file_stem` (e.g. "TEL-0001_tube"), `description`, `origin` (only for parts from another project) |
+| `PartOrigin` | `project` (canonical source folder), `project_name`, `revision` (the release in use here), `imported` |
 | `PartKind` | `Part` or `Assembly` |
 | `Revision` | `id` (e.g. "A.1"), `state` (InWork/Released/Obsolete), `created` (RFC3339), `comment`, `files` (list of RevisionFile), `bom` (list of BomEntry) |
 | `RevisionFile` | `name` (file name in revision folder), `sha256` (hex hash) |
@@ -203,11 +205,25 @@ All types are `serde`-serializable and stored as TOML.
 ### 5.5a Import STEP Assembly (`step_import.rs`, `stepfile.rs`)
 
 1. `StepFile::read` parses the whole file (bytes mapped 1:1 to chars, comments stripped, line breaks inside strings dropped). `structure(merge)` builds `StepStructure`: nodes ordered children-first, from `PRODUCT_DEFINITION` + `NEXT_ASSEMBLY_USAGE_OCCURRENCE`; placements from `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` → `ITEM_DEFINED_TRANSFORMATION` (child→parent = A(item2)·A(item1)⁻¹, swapped if rep_2 is the child's rep), scaled to mm. Names: PRODUCT id, decoded (`\X\FC` → ü).
-2. Merging (default on): leaf key = base name (trailing `_<digits>` stripped) + hash of its geometry graph with ids renumbered and strings blanked; assembly key = base name + sorted (child node, rounded transform). Needed because Fusion writes each copy of a component as its own product (`Wippe_Assy`, `Wippe_Assy_1`, …).
+2. Merging (default on): leaf key = `match_name` + `geometry_hash`; assembly key = `match_name` + sorted (child node, rounded transform). Needed because Fusion writes each copy of a component as its own product (`Wippe_Assy`, `Wippe_Assy_1`, `M3 -5mm v1(Spiegeln)`, `… (1)`, …).
+   - `base_name` strips copy suffixes repeatedly: `_<digits>`, `(<digits>)` and mirror markers `(Spiegeln)`/`(Gespiegelt)`/`(Spiegelung)`/`(Mirror)`/`(Mirrored)`; `match_name` also drops a trailing ` v<digits>` (Fusion's version in product names). A merged node shows the shorter `base_name`.
+   - `geometry_hash` is parameterisation-independent: entity type counts + every face surface and (non-seam) edge curve as a geometric object (`geometric_key`: plane = unsigned normal + distance, cylinder = axis line + radius, cone = apex + axis + angle, sphere, torus, circle, ellipse, line = unsigned direction + foot point; B-splines/others = types + sorted control points). Seam edges (`SEAM_CURVE`, or an edge used twice in one `EDGE_LOOP`) are left out: their position is arbitrary. So Fusion's "(Spiegeln)" copy of a symmetric screw (B-rep mirrored through a plane containing its axis: same solid, different points/orientations) matches the original, while a mirrored asymmetric part (left/right bracket) doesn't. Faceted solids without faces/edges fall back to their point set.
 3. Products with no geometry and no children are skipped (warning); an assembly with solids of its own gets an extra child part `<name> bodies`. Mirrored placements are refused (warning, placed at origin).
 4. Import (in a temp folder, flat names `<number>_<slug>.sc`): each leaf → `extract_part` (forward closure from its PD plus back-anchors PDS/SDR/SRR/STYLED_ITEM/APD and a cut-down MDGPR) → `file.insert_step` script → `.sc` → `create_part`. Each assembly → `component.insert_design` per occurrence (`reuse:true` after the first) + `occurrence.move {occurrence:"<stem>:<k>", to_matrix(row-major 3x4), move_grounded:true}` → `create_part(Assembly)` → links rewritten to `../../<child>/A.1/model.sc`.
 5. On any error the parts already created are deleted again (moved to `deleted/`). GUI runs it on a thread (`StepImportDialog`, mpsc progress messages).
-6. Verified on `examples/Spiegelhalter_Spiegel_Assy.step` (Fusion AP214): 21 parts + 9 assemblies, all 167 bodies at the same bounding boxes as SolidCraft's own import of the whole file, ~2.5 min.
+6. Verified on `examples/Spiegelhalter_Spiegel_Assy.step` (Fusion AP214): all 167 bodies at the same bounding boxes as SolidCraft's own import of the whole file, ~2.5 min. Since mirrored copies merge: 18 parts + 6 assemblies (was 21 + 9); the five DIN 912 M3x5 screws (`M3 -5mm`, `… v1(Spiegeln)`, `…_1`, `… (1)`, `…(Spiegeln)(Spiegeln)`) are one part in one `M3 -5mm` wrapper (×4 in Wippe_Assy, ×54 in Spiegelplatte_Assy).
+7. **Sub-assembly only**: `ImportOptions::root` (node index of `structure(merge)`) → `StepStructure::subtree(root)` keeps that node and everything below it (children-first order kept, root becomes the only top, placed at the origin). `StepStructure::find(name)` (case-insensitive, assemblies first) maps names to nodes; the GUI dialog re-finds the chosen node by name when the merge switch changes the indices. GUI: click an assembly row in the Import STEP window (others fade); CLI: `import-step … --subassembly <name>`. `Wippe_Assy` of the example: 6 parts + 2 assemblies in ~24 s (same 16 body bounding boxes as before the mirror merge).
+
+### 5.5b Parts and Assemblies from Other Projects (`external.rs`)
+
+- **Model**: the released tree of a part of project P is *copied* into this project under the same numbers and folders (`parts/MIR-0030/B.1/…`, files and folders read-only, source `history.toml` copied once). `part.toml` gets `[origin] project, project_name, revision, imported`. No links into P are needed afterwards (projects stay self-contained; copied assembly links `../../MIR-0005/B.1/model.sc` resolve inside this project).
+- **Pinned release**: `Project::latest_revision` returns `origin.revision` for external parts, and `select_revision` returns it for `latest` *and* `released`. So tree, BOM, check-out, viewer and `update_parents` all use the chosen release without special cases. Release configurations (`release:`) still follow the exact linked revisions, so old releases of this project keep the old external release.
+- **Owned elsewhere**: `Project::ensure_own` refuses add files, store iteration (check-in / parent updates), revise, roll back, release and refresh for external parts; `lock_workspace` is a no-op for them; `update_parents` skips external parents with a problem. Workspace copies are made read-only (`protect_external_entries`), refreshed to the pinned release on check-out *and* add-to-workspace, and `checkin_report` refuses edited external entries before storing anything (skips unchanged ones). Released external revisions count as released for releasing an assembly here.
+- **`import_from_project(project, source, number, revision)`** (GUI "Use from project", CLI `use-from`): checks the whole tree first (number used by an own part → refused; part from a different source → refused; file stem clash → refused), then copies missing revision folders and pins every tree part. **`use_release(project, number, rev)`** (GUI "Switch release", CLI `use-release`) does the same from `origin.project` and then `update_parents` on the re-pinned parts, so assemblies here get new revisions (released → next letter, in work → next iteration) linking to and reloading the chosen release. History actions `Imported`, `ReleaseSelected`, `StateSynced`.
+- **Release state follows the source**: `sync_states` rewrites the state of copied revisions that changed in P (e.g. Obsolete), run by the GUI on project open, Refresh and "Sync states" (CLI `sync`); `newer_releases` reports newer releases in P. `available_releases` lists P's released/obsolete revisions (or the local copies when P can't be opened).
+- **Where used** (`where_used_report`, GUI tab "Where used", CLI `where-used`): all levels up in this project (via `Project::where_used`, revisions grouped, `latest` = the latest revision still uses it), then for each other project (`known_projects()` + the part's home) that holds the original or a copy from the same home: a copy line (level 0) and its users below. `known_projects` = `$XDG_CONFIG_HOME/rust-edm/projects.toml`, filled by `remember_project` when the GUI opens a project and by `use-from`.
+- Numbers keep their source prefix (`MIR-…` in a `TEL` project); `next_part_number` only counts the own prefix. Two projects with the same prefix work as long as numbers don't clash (refused at import).
+- Verified with real SolidCraft: Optics demo telescope OPT-0008 released A and B; Observatory OBS-0001 = OPT-0008 + 2× bolt; switching to B made OBS-0001 B.1 (16 bodies exported), `release:OBS-0001:A` still lists OPT A.1, fresh check-out + check-in was clean.
 
 ### 5.6 Delete
 
@@ -341,7 +357,7 @@ If `solidcraft-cli` is missing or fails, previews are skipped with a warning. Th
 
 Four tabs, each with labelled groups of large icon buttons:
 - **Project**: New, Open, Refresh, Save baseline
-- **Part**: New part, New assembly, Import STEP, Add files, Revise, Release, Delete
+- **Part**: New part, New assembly, Import STEP, Add files, Revise, Roll back, Release, Update parts, Other projects (Use from project, Switch release, Sync states), Delete
 - **Workspace**: Check out, Add to workspace, Check in, Remove from workspace, Status, Open folder
 - **View**: ISO image, Interactive 3D, Reset view, Export BOM (CSV)
 
@@ -353,7 +369,7 @@ Two views, toggled by **List** / **Structure** buttons:
 - **List**: All parts sorted by number.
 - **Structure**: Product tree from the BOM of each assembly's revision in the **configuration chosen on the Workspace tab** (`PartRow::shown`, via `workspace::select_revision`; `PartRow::latest` is still used for Revise/Release). Changing the configuration reloads the rows (`shown_configuration`). Parts without a revision in the configuration are greyed with "—". Parts before sub-assemblies at every level (`structure_order`), each group by number. Quantities shown for ×2 and above. Parts used by multiple assemblies appear under each. Cycles are detected and stopped.
 
-Each row has an icon (part/assembly), number, name, revision, quantity, a green check (`Icon::Released`, `assets/icons/released.svg`) when the shown revision is Released, and lock indicator. Right-click menu provides all actions. Double-click opens in SolidCraft.
+Each row has an icon (part/assembly), number, name, revision, quantity, a green check (`Icon::Released`, `assets/icons/released.svg`) when the shown revision is Released, lock indicator, and a blue external-link icon (`Icon::ExternalProject`) for parts from another project. Right-click menu provides all actions. Double-click opens in SolidCraft.
 
 ### 8.4 Detail Tabs
 
@@ -362,6 +378,7 @@ Each row has an icon (part/assembly), number, name, revision, quantity, a green 
 - **Files**: List of files in the shown revision with SHA-256 hashes. Open button for drawings/reports.
 - **History**: All revisions with state, comment, files, and BOM.
 - **BOM**: Indented multi-level parts list (`bom_lines()` in `app.rs`): sub-assemblies are expanded recursively from each assembly's revision in the chosen configuration, with level, quantity in the parent and total quantity. Cycles are listed but not expanded; unknown numbers are shown as "(not in project)". **Export CSV…** (also on the View ribbon) writes `bom_csv()`: `Level,Structure,Number,Name,Type,Revision,State,Qty,Total qty`, top assembly at level 0, `Structure` indented with `..` per level.
+- **Where used**: `where_used_report` across this and the known projects, indented by level, faded when only older revisions use it; cached in `EdmApp::where_used` until the next reload. Info shows "From project" / "Release in use" for external parts.
 - **Viewer**: Either ISO PNG preview or interactive 3D viewer (3MF).
 
 ### 8.5 Dialogs
@@ -400,7 +417,12 @@ All commands take the project path as the first argument (except `status` which 
 | `remove-from-workspace <project> <number> <workspace> --discard` | Remove from workspace |
 | `delete <project> <number> --workspace --discard` | Delete a part |
 | `new-assembly <project> <name> <workspace> --part N:qty` | Create assembly from parts |
-| `import-step <project> <file.step> [--no-merge] [--dry-run]` | Import a STEP assembly (structure printed first) |
+| `import-step <project> <file.step> [--no-merge] [--dry-run] [--subassembly <name>]` | Import a STEP assembly, or only one sub-assembly of it (structure printed first) |
+| `use-from <project> <source project> <number> [--revision B]` | Copy a released tree of another project in and use it |
+| `use-release <project> <number> <revision>` | Use another release of an external part; assemblies follow |
+| `external-releases <project> <number>` | Releases of an external part, which one is in use |
+| `sync <project>` | Release states of external parts follow their projects; lists newer releases |
+| `where-used <project> <number> [--also <project>…]` | Where-used at all levels, across known projects |
 | `open <project> <number> --config --print` | Open in SolidCraft |
 | `checkin <project> <workspace>` | Check in all changes |
 | `status <workspace>` | Show file states |
@@ -431,6 +453,7 @@ All commands take the project path as the first argument (except `status` which 
 - **Read-only views**: Cached in `~/.cache/rust-edm/views/` and never cleaned up automatically.
 - **Parent updates**: start from the *latest* revision of each assembly; a part used only by an older assembly revision triggers nothing. A checked-out assembly is skipped.
 - **Multi-user**: Not supported. Single lock file per part.
+- **External parts**: one release in use per part per project (two assemblies here can't use different releases of the same external part). Only released revisions can be used; changing them means changing the source project and switching release.
 - **Standard parts**: No separate library for bolts, nuts, etc. They are versioned like any other part.
 - **Git integration**: Optional and not implemented. The project folder could be a git repo with git-lfs, but the tool doesn't manage it.
 - **Delete from assembly**: To remove a part from an assembly, delete it inside the assembly in SolidCraft and check in. The part itself cannot be deleted from the project while any assembly revision lists it.

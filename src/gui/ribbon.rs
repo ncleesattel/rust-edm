@@ -34,6 +34,8 @@ pub enum Icon {
     ReleaseForm,
     Verify,
     Settings,
+    ExternalProject,
+    SwitchRelease,
 }
 
 impl Icon {
@@ -72,6 +74,8 @@ impl Icon {
             Icon::ReleaseForm => egui::include_image!("../../assets/icons/release-form.svg"),
             Icon::Verify => egui::include_image!("../../assets/icons/verify.svg"),
             Icon::Settings => egui::include_image!("../../assets/icons/settings.svg"),
+            Icon::ExternalProject => egui::include_image!("../../assets/icons/external-project.svg"),
+            Icon::SwitchRelease => egui::include_image!("../../assets/icons/switch-release.svg"),
         }
     }
 

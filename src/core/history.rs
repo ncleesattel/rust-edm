@@ -24,6 +24,12 @@ pub enum HistoryAction {
     /// A new revision made because a part it uses changed (see `Project::update_parents`).
     Updated,
     Released,
+    /// A released revision copied from another project (see `core::external`).
+    Imported,
+    /// Another release of an external part was chosen for use in this project.
+    ReleaseSelected,
+    /// The release state of a copied revision followed its source project.
+    StateSynced,
 }
 
 impl HistoryAction {
@@ -38,6 +44,9 @@ impl HistoryAction {
             Self::RolledBack => "Rolled back",
             Self::Updated => "Updated parts",
             Self::Released => "Released",
+            Self::Imported => "Copied from project",
+            Self::ReleaseSelected => "Release in use",
+            Self::StateSynced => "State from source project",
         }
     }
 }

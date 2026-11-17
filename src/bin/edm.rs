@@ -5,10 +5,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rust_edm::core::{
     ParentUpdate, PartKind, Project, ProjectConfig,
     demo::create_telescope_demo,
+    external,
     history::local_time,
     release,
     solidcraft::{detect_app, generate_previews, open_in_app, resolve_app},
-    step_import::{ImportOptions, import_step, read_structure},
+    step_import::{ImportOptions, import_step, read_structure, selected_structure},
     workspace::{
         add_to_workspace, checkin_report, checkout, default_view_dir, delete_part, new_assembly,
         open_read_only_view, read_manifest, release_configurations, remove_from_workspace,
@@ -134,6 +135,39 @@ enum Command {
     Releases {
         project: PathBuf,
     },
+    /// Use a released part or assembly of another project here (its released tree is copied in)
+    UseFrom {
+        project: PathBuf,
+        /// The other project's folder
+        source: PathBuf,
+        number: String,
+        /// The release to use, e.g. B or B.1; the latest release when omitted
+        #[arg(long)]
+        revision: Option<String>,
+    },
+    /// Use another release of a part from another project; assemblies here follow it
+    UseRelease {
+        project: PathBuf,
+        number: String,
+        revision: String,
+    },
+    /// List the releases of a part from another project, and which one is in use
+    ExternalReleases {
+        project: PathBuf,
+        number: String,
+    },
+    /// Let copies of parts from other projects follow the release states there (e.g. obsolete)
+    Sync {
+        project: PathBuf,
+    },
+    /// Show every assembly using a part, at all levels, in this and other known projects
+    WhereUsed {
+        project: PathBuf,
+        number: String,
+        /// More project folders to search (projects opened in the app are searched anyway)
+        #[arg(long = "also")]
+        also: Vec<PathBuf>,
+    },
     Show {
         project: PathBuf,
         number: String,
@@ -196,6 +230,9 @@ enum Command {
         /// Only show the structure that would be imported
         #[arg(long)]
         dry_run: bool,
+        /// Import only this sub-assembly (or part), by its name in the STEP file
+        #[arg(long)]
+        subassembly: Option<String>,
     },
     /// Open a part in SolidCraft: the workspace copy when checked out, otherwise a read-only view
     Open {
@@ -386,11 +423,20 @@ fn run() -> Result<()> {
             step,
             no_merge,
             dry_run,
+            subassembly,
         } => {
-            let options = ImportOptions {
+            let mut options = ImportOptions {
                 merge_identical: !no_merge,
+                root: None,
             };
-            let structure = read_structure(&step, &options)?;
+            let mut structure = read_structure(&step, &options)?;
+            if let Some(name) = &subassembly {
+                let root = structure
+                    .find(name)
+                    .with_context(|| format!("no product called {name} in {}", step.display()))?;
+                options.root = Some(root);
+                structure = selected_structure(&structure, &options)?;
+            }
             for (level, node, qty) in structure.outline() {
                 let node = &structure.nodes[node];
                 let kind = if node.is_assembly() { "assembly" } else { "part" };
@@ -485,13 +531,100 @@ fn run() -> Result<()> {
                     println!("{}  {}  -", part.number, part.name);
                     continue;
                 };
+                let from = part
+                    .origin
+                    .as_ref()
+                    .map(|origin| format!("  (from {})", origin.project_name))
+                    .unwrap_or_default();
                 println!(
-                    "{}  {}  {} {}",
-                    part.number,
-                    part.name,
-                    revision.id,
-                    format!("{:?}", revision.state)
+                    "{}  {}  {} {:?}{from}",
+                    part.number, part.name, revision.id, revision.state
                 );
+            }
+        }
+        Command::UseFrom {
+            project,
+            source,
+            number,
+            revision,
+        } => {
+            let project = Project::open(project)?;
+            let outcome = external::import_from_project(&project, &source, &number, revision.as_deref())?;
+            external::remember_project(project.root());
+            external::remember_project(&source);
+            print_use_outcome(&outcome);
+        }
+        Command::UseRelease {
+            project,
+            number,
+            revision,
+        } => {
+            let project = Project::open(project)?;
+            print_use_outcome(&external::use_release(&project, &number, &revision)?);
+        }
+        Command::ExternalReleases { project, number } => {
+            let project = Project::open(project)?;
+            if let Some(origin) = project.origin(&number) {
+                println!("{number} comes from {} ({})", origin.project_name, origin.project);
+            }
+            for release in external::available_releases(&project, &number)? {
+                println!(
+                    "{} {}  {:?}{}{}  {}",
+                    if release.in_use { "*" } else { " " },
+                    release.revision,
+                    release.state,
+                    if release.copied { "" } else { "  (not copied yet)" },
+                    if release.in_use { "  in use" } else { "" },
+                    release.comment
+                );
+            }
+        }
+        Command::Sync { project } => {
+            let project = Project::open(project)?;
+            let (changes, unreachable) = external::sync_states(&project)?;
+            for (number, revision, state) in &changes {
+                println!("{number} {revision} is now {state:?}");
+            }
+            for source in &unreachable {
+                eprintln!("warning: project {source} could not be opened");
+            }
+            for (number, in_use, newest) in external::newer_releases(&project)? {
+                println!("{number}: uses {in_use}, release {newest} is available (edm use-release)");
+            }
+            if changes.is_empty() {
+                println!("Release states are up to date");
+            }
+        }
+        Command::WhereUsed {
+            project,
+            number,
+            also,
+        } => {
+            let project = Project::open(project)?;
+            let mut others = external::known_projects();
+            others.extend(also);
+            let lines = external::where_used_report(&project, &number, &others)?;
+            if lines.is_empty() {
+                println!("{number} is not used by any assembly");
+            }
+            for line in lines {
+                let indent = "  ".repeat(line.level);
+                if line.copy {
+                    let note = if line.revisions.is_empty() {
+                        "original".to_owned()
+                    } else {
+                        format!("copy, uses {}", line.revisions.join(", "))
+                    };
+                    println!("{indent}[{}] {} {} ({note})", line.project_name, line.number, line.name);
+                } else {
+                    println!(
+                        "{indent}{} {}  in {}{}",
+                        line.number,
+                        line.name,
+                        line.revisions.join(", "),
+                        if line.latest { "" } else { "  (not in the latest revision)" }
+                    );
+                }
             }
         }
         Command::Releases { project } => {
@@ -697,6 +830,20 @@ fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_use_outcome(outcome: &external::UseOutcome) {
+    let (number, revision) = &outcome.top;
+    println!("Using {number} {revision}");
+    for (number, revision) in &outcome.copied {
+        println!("  copied {number} {revision}");
+    }
+    for (number, from, to) in &outcome.selected {
+        if !from.is_empty() {
+            println!("  {number}: {from} -> {to}");
+        }
+    }
+    print_parent_updates(&outcome.parents);
 }
 
 fn print_parent_updates(parents: &[ParentUpdate]) {

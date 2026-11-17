@@ -3,4 +3,7 @@ subassemblies are listed below the parts. That should make reading easier.
 2. Change the release filter, so that it can filter for latest, as it is now and release A, B, C... and so on for the top level release.
 To make that happen, the old release structures must be available. That would make it possible to switch back and forth for different configurations.
 3. Enable the roll-back to a previous part or assembly version. Say version C is superior to E. Make it possible to release version C to F.
-
+4. in the STEP import, can we have an option to import a subassembly and not the whole assembly into our vault.
+Can you make it possible to create an assembly from assemblies of other vaults. That would require a where-used analysis.
+Also the release status of the imported assy is then controlled by the vault it resides in. However it should be possible to switch between available releases.
+5. In the STEP import there should be an option to collapse standard parts into one part, even if they are mirrored.

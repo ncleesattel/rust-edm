@@ -164,6 +164,47 @@ impl StepStructure {
         quantities
     }
 
+    /// Only `root` and everything below it, e.g. to import one sub-assembly of a large file. The
+    /// nodes keep their children-first order; `root` becomes the only top-level node (placed at
+    /// the origin). Warnings are kept.
+    pub fn subtree(&self, root: usize) -> Result<StepStructure> {
+        ensure!(root < self.nodes.len(), "no product with index {root} in the STEP structure");
+        let mut keep = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if keep.insert(node) {
+                stack.extend(self.nodes[node].children.iter().map(|child| child.node));
+            }
+        }
+        let new_index: BTreeMap<usize, usize> =
+            keep.iter().enumerate().map(|(new, &old)| (old, new)).collect();
+        let nodes = keep
+            .iter()
+            .map(|&old| {
+                let mut node = self.nodes[old].clone();
+                for child in &mut node.children {
+                    child.node = new_index[&child.node];
+                }
+                node
+            })
+            .collect();
+        Ok(StepStructure {
+            nodes,
+            roots: vec![new_index[&root]],
+            warnings: self.warnings.clone(),
+        })
+    }
+
+    /// The node index of the product called `name` (case-insensitive); assemblies are preferred
+    /// over parts of the same name.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        let matches = |node: &StepNode| node.name.eq_ignore_ascii_case(name.trim());
+        self.nodes
+            .iter()
+            .position(|node| node.is_assembly() && matches(node))
+            .or_else(|| self.nodes.iter().position(matches))
+    }
+
     pub fn part_count(&self) -> usize {
         self.nodes.iter().filter(|node| !node.is_assembly()).count()
     }
@@ -321,9 +362,10 @@ impl StepFile {
         1.0
     }
 
-    /// Reads the assembly structure. With `merge_identical`, products that only differ by a
-    /// `_1`, `_2` suffix and have the same geometry or the same components in the same places
-    /// (as some CAD systems write each copy of a component) become one node.
+    /// Reads the assembly structure. With `merge_identical`, products whose names only differ by
+    /// a copy suffix (`_1`, ` (1)`, `(Spiegeln)`, ` v1`, see [`match_name`]) and that have the
+    /// same solid geometry or the same components in the same places (as some CAD systems write
+    /// each copy of a component) become one node.
     pub fn structure(&self, merge_identical: bool) -> Result<StepStructure> {
         let mut warnings = Vec::new();
         let unit = self.length_unit_mm();
@@ -617,37 +659,216 @@ impl StepFile {
             })
     }
 
-    /// A fingerprint of a part's geometry that ignores entity numbers and names.
+    /// A fingerprint of a part's solid geometry that ignores entity numbers, names and how the
+    /// B-rep happens to be parameterised: how many entities of each type it has, plus every face
+    /// surface and edge curve as a geometric object (a plane by its normal and distance, a
+    /// cylinder by its axis line and radius, …). So a body written twice in a different order,
+    /// or mirrored through one of its planes of symmetry (as Fusion writes the "(Spiegeln)"
+    /// copy of a screw), matches the original, while a left and a right bracket do not.
     fn geometry_hash(&self, representation: u64) -> String {
-        let starts = self.linked_representations(representation);
-        let mut order: Vec<u64> = Vec::new();
-        let mut numbers: HashMap<u64, usize> = HashMap::new();
-        let mut stack: Vec<u64> = starts.into_iter().rev().collect();
+        let angle = self.plane_angle_unit_rad();
+        let mut seen = BTreeSet::new();
+        let mut stack = self.linked_representations(representation);
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        let mut shapes: Vec<String> = Vec::new();
+        let mut edges: Vec<(u64, String)> = Vec::new();
+        let mut seams = BTreeSet::new();
+        let mut points: Vec<String> = Vec::new();
         while let Some(id) = stack.pop() {
-            if numbers.contains_key(&id) {
+            if !seen.insert(id) {
                 continue;
             }
-            numbers.insert(id, order.len());
-            order.push(id);
-            if let Some(entity) = self.entity(id) {
-                for reference in entity.refs.iter().rev() {
-                    if !numbers.contains_key(reference) {
-                        stack.push(*reference);
+            let Some(entity) = self.entity(id) else {
+                continue;
+            };
+            stack.extend(entity.refs.iter().copied());
+            let kind: Vec<&str> = entity.records.iter().map(|(name, _)| name.as_str()).collect();
+            *kinds.entry(kind.join("+")).or_default() += 1;
+            let values = &entity.records[0].1;
+            match entity.kind() {
+                "ADVANCED_FACE" | "FACE_SURFACE" => {
+                    if let Some(surface) = values.get(2).and_then(Value::as_ref) {
+                        shapes.push(format!("face:{}", self.geometric_key(surface, angle)));
                     }
                 }
+                "EDGE_CURVE" => {
+                    if let Some(curve) = values.get(3).and_then(Value::as_ref) {
+                        if self.entity(curve).is_some_and(|curve| curve.kind() == "SEAM_CURVE") {
+                            seams.insert(id);
+                        }
+                        edges.push((id, format!("edge:{}", self.geometric_key(curve, angle))));
+                    }
+                }
+                "EDGE_LOOP" => {
+                    // An edge used twice in one loop is the seam of a closed surface.
+                    let mut used = BTreeSet::new();
+                    let mut refs = Vec::new();
+                    if let Some(list) = values.get(1) {
+                        list.collect_refs(&mut refs);
+                    }
+                    for oriented in refs {
+                        if let Some(edge) = self
+                            .entity(oriented)
+                            .and_then(|oriented| oriented.arg("ORIENTED_EDGE", 3))
+                            .and_then(Value::as_ref)
+                        {
+                            if !used.insert(edge) {
+                                seams.insert(edge);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(point) = self.point(id) {
+                points.push(key3(point));
             }
         }
+        // Seams lie wherever the CAD system started the closed surface (mirrored in a mirrored
+        // copy), so they are no part of the shape.
+        shapes.extend(
+            edges
+                .into_iter()
+                .filter(|(edge, _)| !seams.contains(edge))
+                .map(|(_, key)| key),
+        );
+        if shapes.is_empty() {
+            // No faces or edges (e.g. a faceted solid): compare its points instead.
+            shapes = points;
+        }
+        shapes.sort();
         let mut hasher = Sha256::new();
-        for id in &order {
-            if let Some(entity) = self.entity(*id) {
-                let canonical = rewrite_text(&entity.text, |reference| {
-                    numbers.get(&reference).map(|number| *number as u64)
-                }, true);
-                hasher.update(canonical.as_bytes());
-                hasher.update(b";");
-            }
+        for (kind, count) in &kinds {
+            hasher.update(format!("{kind}={count};").as_bytes());
+        }
+        for shape in &shapes {
+            hasher.update(shape.as_bytes());
+            hasher.update(b";");
         }
         format!("{:x}", hasher.finalize())
+    }
+
+    /// Radians per unit of the file's plane angles (cone angles).
+    fn plane_angle_unit_rad(&self) -> f64 {
+        let degrees = self.entities.values().any(|entity| {
+            entity.record("PLANE_ANGLE_UNIT").is_some()
+                && entity.record("CONVERSION_BASED_UNIT").is_some_and(|values| {
+                    values
+                        .first()
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name.to_ascii_uppercase().starts_with("DEG"))
+                })
+        });
+        if degrees { std::f64::consts::PI / 180.0 } else { 1.0 }
+    }
+
+    /// A surface or curve as a geometric object, independent of its parameterisation (where its
+    /// placement's origin and reference direction lie, which way its axis points).
+    fn geometric_key(&self, id: u64, angle_unit: f64) -> String {
+        let Some(entity) = self.entity(id) else {
+            return String::new();
+        };
+        let kind = entity.kind();
+        let values = &entity.records[0].1;
+        let number = |index: usize| match values.get(index) {
+            Some(Value::Num(number)) => *number,
+            _ => 0.0,
+        };
+        let placement = |index: usize| {
+            self.axis_placement(values.get(index).and_then(Value::as_ref), 1.0)
+                .ok()
+                .map(|matrix| {
+                    let column = |c: usize| [matrix[0][c], matrix[1][c], matrix[2][c]];
+                    (column(3), column(2), column(0))
+                })
+        };
+        let simple = entity.records.len() == 1;
+        let key = match kind {
+            "SURFACE_CURVE" | "SEAM_CURVE" if simple => {
+                return values
+                    .get(1)
+                    .and_then(Value::as_ref)
+                    .map(|curve| self.geometric_key(curve, angle_unit))
+                    .unwrap_or_default();
+            }
+            "PLANE" if simple => placement(1).map(|(origin, z, _)| {
+                let normal = unsigned(z);
+                format!("plane {} {}", key3(normal), key1(dot(normal, origin)))
+            }),
+            "CYLINDRICAL_SURFACE" if simple => placement(1).map(|(origin, z, _)| {
+                let axis = unsigned(z);
+                format!("cylinder {} {} {}", key3(axis), key3(foot(origin, axis)), key1(number(2)))
+            }),
+            "CONICAL_SURFACE" if simple => placement(1).map(|(origin, z, _)| {
+                let semi_angle = number(3) * angle_unit;
+                let apex = if semi_angle.tan().abs() > 1e-12 {
+                    let along = number(2) / semi_angle.tan();
+                    [origin[0] - z[0] * along, origin[1] - z[1] * along, origin[2] - z[2] * along]
+                } else {
+                    foot(origin, unsigned(z))
+                };
+                format!("cone {} {} {}", key3(unsigned(z)), key3(apex), key1(semi_angle.abs()))
+            }),
+            "SPHERICAL_SURFACE" if simple => placement(1)
+                .map(|(origin, _, _)| format!("sphere {} {}", key3(origin), key1(number(2)))),
+            "TOROIDAL_SURFACE" if simple => placement(1).map(|(origin, z, _)| {
+                format!(
+                    "torus {} {} {} {}",
+                    key3(origin),
+                    key3(unsigned(z)),
+                    key1(number(2)),
+                    key1(number(3))
+                )
+            }),
+            "CIRCLE" if simple => placement(1).map(|(origin, z, _)| {
+                format!("circle {} {} {}", key3(origin), key3(unsigned(z)), key1(number(2)))
+            }),
+            "ELLIPSE" if simple => placement(1).map(|(origin, z, x)| {
+                format!(
+                    "ellipse {} {} {} {} {}",
+                    key3(origin),
+                    key3(unsigned(z)),
+                    key3(unsigned(x)),
+                    key1(number(2)),
+                    key1(number(3))
+                )
+            }),
+            "LINE" if simple => {
+                let point = values.get(1).and_then(Value::as_ref).and_then(|id| self.point(id));
+                let direction = values
+                    .get(2)
+                    .and_then(Value::as_ref)
+                    .and_then(|vector| self.entity(vector))
+                    .and_then(|vector| vector.arg("VECTOR", 1))
+                    .and_then(Value::as_ref)
+                    .and_then(|id| self.direction(id))
+                    .and_then(normalize);
+                point.zip(direction).map(|(point, direction)| {
+                    let direction = unsigned(direction);
+                    format!("line {} {}", key3(direction), key3(foot(point, direction)))
+                })
+            }
+            _ => None,
+        };
+        key.unwrap_or_else(|| {
+            // B-splines and anything else: its types and the set of points that define it.
+            let mut points = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![id];
+            while let Some(current) = stack.pop() {
+                if !seen.insert(current) {
+                    continue;
+                }
+                if let Some(point) = self.point(current) {
+                    points.push(key3(point));
+                } else if let Some(child) = self.entity(current) {
+                    stack.extend(child.refs.iter().copied());
+                }
+            }
+            points.sort();
+            let kinds: Vec<&str> = entity.records.iter().map(|(name, _)| name.as_str()).collect();
+            format!("{} {}", kinds.join("+"), points.join(" "))
+        })
     }
 
     /// A complete STEP file with only the given product definition: its product, shape and
@@ -851,7 +1072,7 @@ impl Builder<'_> {
                 })
                 .collect();
             signature.sort();
-            let key = format!("asm:{}:{}", base_name(&name), signature.join("|"));
+            let key = format!("asm:{}:{}", match_name(&name), signature.join("|"));
             Some(self.add_node(name, description, definition, key, children, false))
         } else if geometry {
             let key = self.leaf_key(definition, &name);
@@ -873,7 +1094,7 @@ impl Builder<'_> {
             .get(&definition)
             .map(|representation| self.file.geometry_hash(*representation))
             .unwrap_or_default();
-        format!("part:{}:{hash}", base_name(name))
+        format!("part:{}:{hash}", match_name(name))
     }
 
     fn add_node(
@@ -896,7 +1117,9 @@ impl Builder<'_> {
                 existing.copies.push(definition);
             }
             if existing.name != name {
-                existing.name = base_name(&existing.name).to_owned();
+                // e.g. `M3 -5mm` for `M3 -5mm` and `M3 -5mm v1(Spiegeln)`
+                let (old, new) = (base_name(&existing.name), base_name(&name));
+                existing.name = if new.len() < old.len() { new } else { old }.to_owned();
             }
             return node;
         }
@@ -914,12 +1137,42 @@ impl Builder<'_> {
     }
 }
 
-/// `Wippe_Assy_2` → `Wippe_Assy`: the suffix CAD systems add to copies of a component.
+/// Markers Fusion and other CAD systems append to the name of a mirrored copy.
+const MIRROR_MARKERS: &[&str] = &["spiegeln", "gespiegelt", "spiegelung", "mirror", "mirrored"];
+
+/// `Wippe_Assy_2` → `Wippe_Assy`, `M3x5(Spiegeln) (1)` → `M3x5`: the suffixes CAD systems add to
+/// copies and mirrored copies of a component.
 pub fn base_name(name: &str) -> &str {
-    let name = name.trim();
-    if let Some((base, suffix)) = name.rsplit_once('_') {
-        if !base.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
-            return base;
+    let mut name = name.trim();
+    loop {
+        let before = name;
+        if let Some((base, suffix)) = name.rsplit_once('_') {
+            if !base.trim().is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                name = base.trim_end();
+            }
+        }
+        if let Some(open) = name.strip_suffix(')').and_then(|rest| rest.rfind('(')) {
+            let inner = name[open + 1..name.len() - 1].trim();
+            let base = name[..open].trim_end();
+            let copy = !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit());
+            if !base.is_empty() && (copy || MIRROR_MARKERS.contains(&inner.to_lowercase().as_str())) {
+                name = base;
+            }
+        }
+        if name == before {
+            return name;
+        }
+    }
+}
+
+/// The name copies are matched by: [`base_name`] without the version Fusion adds to product
+/// names (`M3 -5mm v1(Spiegeln)` → `M3 -5mm`, like the product `M3 -5mm`).
+pub fn match_name(name: &str) -> &str {
+    let name = base_name(name);
+    if let Some((base, version)) = name.rsplit_once(' ') {
+        let digits = version.strip_prefix('v').or_else(|| version.strip_prefix('V'));
+        if !base.trim().is_empty() && digits.is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) {
+            return base_name(base);
         }
     }
     name
@@ -928,6 +1181,32 @@ pub fn base_name(name: &str) -> &str {
 fn round(value: f64) -> f64 {
     let rounded = (value * 1e4).round() / 1e4;
     if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+fn key1(value: f64) -> String {
+    format!("{:.4}", round(value))
+}
+
+fn key3(point: [f64; 3]) -> String {
+    format!("{},{},{}", key1(point[0]), key1(point[1]), key1(point[2]))
+}
+
+/// A unit direction with the sign that makes its first (non-zero) component positive: an axis
+/// line without its orientation.
+fn unsigned(direction: [f64; 3]) -> [f64; 3] {
+    let direction = normalize(direction).unwrap_or(direction);
+    let first = direction.iter().copied().find(|value| round(*value) != 0.0).unwrap_or(0.0);
+    if first < 0.0 { scale(direction, -1.0) } else { direction }
+}
+
+/// The point of the line through `point` along the unit `direction` closest to the origin.
+fn foot(point: [f64; 3], direction: [f64; 3]) -> [f64; 3] {
+    let along = dot(point, direction);
+    [
+        point[0] - direction[0] * along,
+        point[1] - direction[1] * along,
+        point[2] - direction[2] * along,
+    ]
 }
 
 fn scale(point: [f64; 3], factor: f64) -> [f64; 3] {
@@ -1117,54 +1396,6 @@ fn split_statements(text: &str) -> Vec<(usize, String)> {
         index += width;
     }
     statements
-}
-
-/// Replaces `#n` references outside strings; with `blank_strings`, strings become `''`.
-fn rewrite_text(text: &str, mut map: impl FnMut(u64) -> Option<u64>, blank_strings: bool) -> String {
-    let characters: Vec<char> = text.chars().collect();
-    let mut result = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < characters.len() {
-        let character = characters[index];
-        if character == '\'' {
-            let mut end = index + 1;
-            while end < characters.len() {
-                if characters[end] == '\'' {
-                    if characters.get(end + 1) == Some(&'\'') {
-                        end += 2;
-                        continue;
-                    }
-                    break;
-                }
-                end += 1;
-            }
-            if blank_strings {
-                result.push_str("''");
-            } else {
-                result.extend(&characters[index..=end.min(characters.len() - 1)]);
-            }
-            index = end + 1;
-        } else if character == '#' {
-            let mut end = index + 1;
-            while end < characters.len() && characters[end].is_ascii_digit() {
-                end += 1;
-            }
-            let number: Option<u64> = characters[index + 1..end].iter().collect::<String>().parse().ok();
-            match number.and_then(&mut map) {
-                Some(new) => {
-                    let _ = write!(result, "#{new}");
-                }
-                None => result.extend(&characters[index..end]),
-            }
-            index = end;
-        } else if !character.is_whitespace() {
-            result.push(character);
-            index += 1;
-        } else {
-            index += 1;
-        }
-    }
-    result
 }
 
 fn truncate(text: &str) -> String {
@@ -1518,6 +1749,107 @@ pub(crate) mod tests {
         assert!(part.contains("#900=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(#415),#6);"));
         assert!(part.starts_with("ISO-10303-21;"));
         assert!(part.ends_with("END-ISO-10303-21;\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn copy_and_mirror_suffixes_are_ignored_when_matching_names() {
+        assert_eq!(base_name("M3x5(Spiegeln)"), "M3x5");
+        assert_eq!(base_name("M3x5(Spiegeln) (1)"), "M3x5");
+        assert_eq!(base_name("M3x5(Spiegeln)(Spiegeln)_2"), "M3x5");
+        assert_eq!(base_name("Bracket (Mirror)"), "Bracket");
+        assert_eq!(base_name("Hülse (6mm)"), "Hülse (6mm)");
+        assert_eq!(base_name("(1)"), "(1)");
+        assert_eq!(match_name("M3 -5mm v1(Spiegeln)"), "M3 -5mm");
+        assert_eq!(match_name("M3 -5mm"), "M3 -5mm");
+        assert_eq!(match_name("M4 Nut v3"), "M4 Nut");
+        assert_eq!(match_name("v1"), "v1");
+    }
+
+    /// Products with a cylinder-and-plane solid each: `(name, mirrored parameterisation, plane y)`.
+    fn solids_step(products: &[(&str, bool, f64)]) -> String {
+        let mut data = String::from(
+            "#1=APPLICATION_CONTEXT('automotive design');\n\
+             #3=PRODUCT_CONTEXT('part definition',#1,'mechanical');\n\
+             #4=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n\
+             #5=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+             #6=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) REPRESENTATION_CONTEXT('',''));\n",
+        );
+        for (index, (name, mirrored, plane_y)) in products.iter().enumerate() {
+            let p = 100 * (index as u64 + 1);
+            let b = p + 10;
+            let (axis, seam_y, sense) = if *mirrored { (-1.0, -0.5, ".F.") } else { (1.0, 0.5, ".T.") };
+            let _ = write!(
+                data,
+                "#{p}=PRODUCT('{name}','{name}',$,(#3));\n\
+                 #{}=PRODUCT_DEFINITION_FORMATION('',$,#{p});\n\
+                 #{}=PRODUCT_DEFINITION('{name}','',#{},#4);\n\
+                 #{}=PRODUCT_DEFINITION_SHAPE('',$,#{});\n\
+                 #{}=SHAPE_DEFINITION_REPRESENTATION(#{},#{});\n",
+                p + 1,
+                p + 2,
+                p + 1,
+                p + 3,
+                p + 2,
+                p + 4,
+                p + 3,
+                b + 23,
+            );
+            let lines = [
+                "CARTESIAN_POINT('',(0.,0.,0.))".to_owned(),
+                format!("DIRECTION('',(0.,0.,{axis:?}))"),
+                "DIRECTION('',(1.,0.,0.))".to_owned(),
+                format!("AXIS2_PLACEMENT_3D('',#{},#{},#{})", b, b + 1, b + 2),
+                format!("CYLINDRICAL_SURFACE('',#{},1.)", b + 3),
+                format!("CARTESIAN_POINT('',(0.866025403784439,{seam_y:?},0.))"),
+                "DIRECTION('',(0.,0.,1.))".to_owned(),
+                format!("VECTOR('',#{},1.)", b + 6),
+                format!("LINE('',#{},#{})", b + 5, b + 7),
+                format!("VERTEX_POINT('',#{})", b + 5),
+                format!("EDGE_CURVE('',#{},#{},#{},.T.)", b + 9, b + 9, b + 8),
+                format!("ORIENTED_EDGE('',*,*,#{},.T.)", b + 10),
+                format!("ORIENTED_EDGE('',*,*,#{},.F.)", b + 10),
+                format!("EDGE_LOOP('',(#{},#{}))", b + 11, b + 12),
+                format!("FACE_BOUND('',#{},.T.)", b + 13),
+                format!("ADVANCED_FACE('',(#{}),#{},{sense})", b + 14, b + 4),
+                format!("CARTESIAN_POINT('',(0.,{plane_y:?},0.))"),
+                "DIRECTION('',(0.,1.,0.))".to_owned(),
+                format!("AXIS2_PLACEMENT_3D('',#{},#{},#{})", b + 16, b + 17, b + 2),
+                format!("PLANE('',#{})", b + 18),
+                format!("ADVANCED_FACE('',(),#{},.F.)", b + 19),
+                format!("CLOSED_SHELL('',(#{},#{}))", b + 15, b + 20),
+                format!("MANIFOLD_SOLID_BREP('',#{})", b + 21),
+                format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{}),#6)", b + 22),
+            ];
+            for (offset, line) in lines.iter().enumerate() {
+                let _ = writeln!(data, "#{}={line};", b + offset as u64);
+            }
+        }
+        format!(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('t.step','',(''),(''),'','','');\n\
+             FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{data}ENDSEC;\nEND-ISO-10303-21;\n"
+        )
+    }
+
+    #[test]
+    fn a_mirrored_copy_of_a_symmetric_body_is_the_same_part() -> Result<()> {
+        // The pin is symmetric about y = 0, so its "(Spiegeln)" copy (written with the seam,
+        // axis and face sense mirrored) is the same solid; the bracket's plane moves from y = 2
+        // to y = -2, so its mirror image is a different part.
+        let file = StepFile::parse(&solids_step(&[
+            ("Pin", false, 0.0),
+            ("Pin(Spiegeln)", true, 0.0),
+            ("Bracket", false, 2.0),
+            ("Bracket(Spiegeln)", true, -2.0),
+        ]))?;
+        let structure = file.structure(true)?;
+        let parts: Vec<(&str, usize)> = structure
+            .nodes
+            .iter()
+            .map(|node| (node.name.as_str(), node.copies.len()))
+            .collect();
+        assert_eq!(parts, [("Pin", 2), ("Bracket", 1), ("Bracket(Spiegeln)", 1)]);
+        assert_eq!(file.structure(false)?.part_count(), 4);
         Ok(())
     }
 

@@ -159,9 +159,29 @@ fn bring_into_workspace(
         &mut BTreeSet::new(),
     );
     relink_entries(project, &mut manifest, first_new, workspace)?;
+    protect_external_entries(project, &manifest, workspace)?;
     write_manifest(workspace, &manifest)?;
     result?;
     Ok(manifest)
+}
+
+/// Workspace copies of parts from other projects are read-only: they are used, not edited.
+fn protect_external_entries(
+    project: &Project,
+    manifest: &WorkspaceManifest,
+    workspace: &Path,
+) -> Result<()> {
+    for entry in &manifest.entries {
+        if project.is_external(&entry.number) {
+            for file in &entry.files {
+                let path = workspace.join(&file.workspace_name);
+                if path.is_file() {
+                    set_writable(&path, false)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Removes a part from a workspace: deletes its workspace files, drops it from the manifest and
@@ -369,8 +389,9 @@ fn checkout_part(
             // An untouched copy of a revision this project no longer has (the workspace was made
             // for an earlier project in the same folder), or of an older revision than the one
             // being checked out: replace it with a fresh copy of the selected revision.
+            // External parts follow the release chosen for use, also without a lock.
             let stale = !known
-                || (lock
+                || ((lock || project.is_external(number))
                     && select_revision(project, number, configuration)
                         .is_ok_and(|selected| selected.id != entry.revision));
             if stale {
@@ -694,6 +715,10 @@ pub fn select_revision(project: &Project, number: &str, configuration: &str) -> 
             .find(|part| part.number == number)
             .context("part is not included in baseline")?;
         return project.revision(number, &part.revision);
+    }
+    if project.is_external(number) {
+        // Its own project releases it; here it is always the release chosen for use.
+        return project.latest_revision(number);
     }
     let revisions = project.revisions(number)?;
     if configuration == "released" {
@@ -1126,11 +1151,31 @@ pub fn checkin_report(project: &Project, workspace: impl AsRef<Path>) -> Result<
         write_manifest(workspace, &manifest)?;
     }
     added?;
+    let edited_external: Vec<String> = manifest
+        .entries
+        .iter()
+        .filter(|entry| project.is_external(&entry.number) && !entry_is_unchanged(workspace, entry))
+        .map(|entry| {
+            let source = project
+                .origin(&entry.number)
+                .map(|origin| origin.project_name)
+                .unwrap_or_default();
+            format!("{} (from project {source})", entry.number)
+        })
+        .collect();
+    ensure!(
+        edited_external.is_empty(),
+        "{} changed in the workspace, but parts from other projects can only be changed in their own project; remove them from the workspace with discard and add them again",
+        edited_external.join(", ")
+    );
     let parts = link_resolver(project, &manifest)?;
     let mut updated = Vec::new();
     for index in checkin_order(project, &parts, workspace, &manifest) {
         let _ = rewrite_workspace_entry_links(&parts, &manifest, index, workspace)?;
         let mut entry = manifest.entries[index].clone();
+        if project.is_external(&entry.number) {
+            continue;
+        }
         let part = project.part(&entry.number)?;
         let previous = if entry.revision.is_empty() {
             None
