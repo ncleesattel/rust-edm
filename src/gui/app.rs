@@ -2731,11 +2731,20 @@ impl EdmApp {
         ui.separator();
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.label(egui::RichText::new("Files").strong());
+            let directory = mfg::mfg_revision_dir(project, &part.number, &shown.id);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Files").strong());
+                if ui
+                    .add_enabled(directory.is_dir(), egui::Button::image_and_text(Icon::OpenFolder.image(14.0), "Open folder"))
+                    .on_hover_text("Show the files in the file manager, e.g. to upload a .bgcode to the printer")
+                    .clicked()
+                {
+                    actions.push(Action::OpenFile(directory.clone()));
+                }
+            });
             if shown.files.is_empty() {
                 ui.label(egui::RichText::new("None yet — add files or use Open in PrusaSlicer").weak());
             }
-            let directory = mfg::mfg_revision_dir(project, &part.number, &shown.id);
             egui::Grid::new("mfg-files").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
                 for file in &shown.files {
                     ui.label(&file.name);
@@ -2753,14 +2762,17 @@ impl EdmApp {
             if shown.state != RevisionState::InWork {
                 let addenda = addenda::addenda(project, &part.number, &shown.id).unwrap_or_default();
                 ui.add_space(8.0);
+                let folder = addenda::addenda_dir(project, &part.number, &shown.id);
                 ui.horizontal(|ui| {
                     ui.add(Icon::Addendum.image(16.0));
                     ui.label(egui::RichText::new("Added after release").strong());
                     if ui.small_button("Add…").clicked() {
                         actions.push(Action::MfgAddAddendum);
                     }
+                    if folder.is_dir() && ui.small_button("Open folder").clicked() {
+                        actions.push(Action::OpenFile(folder.clone()));
+                    }
                 });
-                let folder = addenda::addenda_dir(project, &part.number, &shown.id);
                 egui::Grid::new("mfg-addenda").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
                     for item in &addenda {
                         ui.label(&item.name);
