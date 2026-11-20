@@ -331,7 +331,7 @@ pub fn resolve_app(configured: &str) -> Result<String> {
         return Ok(configured.trim().to_owned());
     }
     detect_app().context(
-        "SolidCraft application not found; set solidcraft_app in edm-project.toml to its program path",
+        "SolidCraft application not found; set its command in the project settings (edm settings --solidcraft-app)",
     )
 }
 

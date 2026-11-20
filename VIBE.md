@@ -175,9 +175,9 @@ All types are `serde`-serializable and stored as TOML.
 - **Check-in on InWork**: Creates the next iteration (`A.2`, `A.3`, …). Copies unchanged files from the previous iteration, then overwrites changed ones.
 - **Parent assemblies follow (`Project::update_parents`)**: after a revise (`revise_with_parents`, used by GUI and CLI) or a workspace check-in (`checkin_report`), every assembly whose *latest* revision links to an older revision of a changed part gets a new revision, bottom-up to the top assembly: a Released assembly is revised (`A.1` → `B.1`), an InWork one gets its next iteration. The new `model.sc` links are rewritten to `../../<child>/<latest rev>/model.sc` (exact numbers kept), BOM/hashes/previews are regenerated, comment `Updated to TEL-0006 B.1, …`. Released revisions are never touched, so "Latest released" keeps the old consistent tree. Checked-out assemblies are skipped and reported as `ParentUpdate::problem` (their own check-in updates them). Running it again is a no-op.
 - **Assemblies carry copies of their parts' bodies.** Rewriting a link path alone is not enough: SolidCraft (and `solidcraft-cli run --out x.3mf` / `snapshot`) shows the bodies stored inside the assembly `.sc`. So before previews are made, `Project::reload_linked_parts` runs `solidcraft::update_links` (`component.update_links`, saved next to the model so relative links resolve, then renamed over it). It runs in `update_parents` on the new revision folder and in check-in on the workspace model. Failures only warn (reported in `ParentUpdate::problem`); the model then keeps its old bodies. Because `update_parents` goes children-first, a sub-assembly's refreshed `.sc` is what its parent reloads.
-- **Repair**: `Project::refresh_assemblies(numbers)` / `edm refresh <project> [numbers…]` / GUI Part tab **Update parts** reload and re-preview the latest *in-work* revision of the given assemblies and their sub-assemblies (released ones are never touched). Use it on revisions created before this rule existed.
+- **Repair**: `Project::refresh_assemblies(numbers)` / `edm refresh <project> [numbers…]` / GUI Design tab **Update parts** reload and re-preview the latest *in-work* revision of the given assemblies and their sub-assemblies (released ones are never touched). Use it on revisions created before this rule existed.
 
-- **Roll back** (`Project::roll_back`, `roll_back_target`, `roll_back_with_parents`): copies the files and parts list of an older revision (e.g. `C.1`) into a new *InWork* revision. After a Released/Obsolete latest revision it is the next letter (`E` -> `F.1`); while the latest is InWork it is its next iteration (`E.2` -> `E.3`). Nothing is renumbered or changed; refused while the part is locked or when the source is already the latest. `rev.comment` = "Rolled back to C.1: ...", history action `RolledBack`. Assemblies above follow via `update_parents`, as after a revise. GUI: Part tab **Roll back** (also right-click menu and a **Roll back…** button per older revision in the History tab) opens `RollBackDialog`, which can release the new revision right away (`release_tree(.., true)`). CLI: `edm roll-back <project> <number> <revision> [--comment] [--release]`.
+- **Roll back** (`Project::roll_back`, `roll_back_target`, `roll_back_with_parents`): copies the files and parts list of an older revision (e.g. `C.1`) into a new *InWork* revision. After a Released/Obsolete latest revision it is the next letter (`E` -> `F.1`); while the latest is InWork it is its next iteration (`E.2` -> `E.3`). Nothing is renumbered or changed; refused while the part is locked or when the source is already the latest. `rev.comment` = "Rolled back to C.1: ...", history action `RolledBack`. Assemblies above follow via `update_parents`, as after a revise. GUI: Design tab **Roll back** (also right-click menu and a **Roll back…** button per older revision in the History tab) opens `RollBackDialog`, which can release the new revision right away (`release_tree(.., true)`). CLI: `edm roll-back <project> <number> <revision> [--comment] [--release]`.
 
 ### 5.3 Check-out
 
@@ -192,7 +192,7 @@ All types are `serde`-serializable and stored as TOML.
 5. Creates `lock.toml` for each part.
 6. Configuration determines which revision: `"latest"` (latest non-Obsolete), `"released"` (latest Released), `"baseline:<name>"`, or `"release:<top number>:<revision>"`.
    - **Release configurations** (`workspace.rs`: `release_configurations`, `release_tree_revisions`, `select_revision`): every Released revision of a top-level assembly (an assembly no other part's *latest* revision uses) is a configuration, e.g. `release:TEL-0008:A.1`, labelled "TEL-0008 Telescope - Release A". The revision may also be just the letter (`release:TEL-0008:A` = newest released iteration of A). The tree is derived on the fly by following the exact revision folders each released assembly links to (`bom_revisions`), so old release structures stay available without extra files. Parts outside that tree have no revision in it (greyed out / hidden in the Structure view). Results are cached in a process-wide map because released revisions are immutable.
-   - GUI: the configuration combo (`configuration_combo` in `app.rs`) sits on the Workspace tab and above the parts panel; it lists Latest, Latest released, the releases, then baselines. CLI: `edm releases <project>` lists them.
+   - GUI: the configuration combo (`configuration_combo` in `app.rs`) sits on the Project tab and above the parts panel; it lists Latest, Latest released, the releases, then baselines. CLI: `edm releases <project>` lists them.
 
 ### 5.4 Check-in
 
@@ -279,13 +279,13 @@ All types are `serde`-serializable and stored as TOML.
   - `release-form.pdf`: own minimal PDF writer (`pdf.rs`: Helvetica/Courier, WinAnsi so umlauts work, flate-compressed RGBA images, no extra crates). Header + ISO picture, signature box with the manifest SHA-256, indented structure, then per revision: revision history, history log, files, "Uses".
   - The revision folder is made writable only while writing and read-only afterwards. A record failure never undoes a release (`ReleaseOutcome::record` is `Err(String)`).
 - **Verify**: `release::verify_release` compares every listed file against the manifest, reports extra/missing files and non-released revisions, and checks the signature with `gpg --status-fd 1 --verify` (GOODSIG/VALIDSIG/BADSIG/NO_PUBKEY…).
-- GUI: Project tab → Settings (user, GPG key picked from `gpg --list-secret-keys`); View tab → Release form (opens, creates it for revisions released before this feature) and Verify; History tab shows the log. CLI: `settings`, `gpg-keys`, `history`, `release-form`, `verify` (exit 2 on problems), `create --user --gpg-key`.
+- GUI: Project tab → Settings (user, GPG key picked from `gpg --list-secret-keys`, SolidCraft and PrusaSlicer commands); View tab → Release form (opens, creates it for revisions released before this feature) and Verify; History tab shows the log. CLI: `settings`, `gpg-keys`, `history`, `release-form`, `verify` (exit 2 on problems), `create --user --gpg-key`.
 
 ### 5.10 Files Added After a Release (`addenda.rs`)
 
 - Released (or obsolete) revisions stay byte-identical; new reports etc. go to `parts/<N>/addenda/<rev>/` with `addenda.toml` (`[[addendum]]` name, sha256, added, user, note). Files are read-only; a name can't be added twice. In-work revisions and external parts are refused. History action `AddendumAdded`.
 - `verify_release` (and `verify_mfg_release`) list them in `VerifyReport::info` (with CHANGED/MISSING when the checksum differs), never in `problems`, so signed manifests stay valid.
-- GUI: Part tab **Add after release** (and **Add…** in the Files tab) opens `AddendumDialog` (files + note); the Files tab has an "Added after release" section with an orange ADDED AFTER RELEASE marker, date, user, note and Open. CLI: `addendum`, `show` lists them (`+ name added after release by …`).
+- GUI: Design tab **Add after release** (and **Add…** in the Files tab) opens `AddendumDialog` (files + note); the Files tab has an "Added after release" section with an orange ADDED AFTER RELEASE marker, date, user, note and Open. CLI: `addendum`, `show` lists them (`+ name added after release by …`).
 
 ### 5.11 Category Tag (tools, rigs)
 
@@ -297,7 +297,7 @@ All types are `serde`-serializable and stored as TOML.
 - **Ids** `M<major>.<iteration>`: `create_mfg(n, eng, comment)` needs a *Released* engineering revision and gives `M1.1` (or the next major when data exists). `add_mfg_files` / `remove_mfg_file` / `set_order_items` (`add_order_item`, `remove_order_item`) change the latest *in-work* revision in place. `revise_mfg(n, Some("B.1"), …)` after a manufacturing release gives `M2.1`, copying files and order items, optionally on a newer engineering release. `store_mfg_iteration` (slicer check-in) gives `M1.2`. All refuse while `mfg-lock.toml` exists.
 - **Release** `release_mfg(n, id)`: latest, in work, not locked, engineering still Released (an Obsolete one blocks). Files, `mfg.toml` and folder become read-only; `MfgReleased` is logged; then `release::write_mfg_release_record` writes `mfg-release-manifest.toml` (`MfgReleaseManifest`: files, order items, engineering revision and the SHA-256 of its `release-manifest.toml`), the `.asc` signature (same `sign_manifest`/gpg code as engineering) and `mfg-release-form.pdf` (amber title bar, ISO picture of the engineering revision, files, order items, mfg revisions, mfg history). Assemblies return `MfgReleaseOutcome::warnings` for parts below (`children_without_mfg_release`) that have no released manufacturing data — non-blocking, bought parts may need none. `verify_mfg_release` checks files, order items, extra files, signature; an engineering revision that is no longer released is an info warning. `add_mfg_addenda` for files after a manufacturing release.
 - **PrusaSlicer** (no API): `slicer::mfg_checkout(n, folder)` takes the in-work revision (starting `M1.1` on the latest engineering release, or revising after a release), copies its files, plus the engineering `model.3mf` as `<stem>_print.3mf` when it has no 3MF, writes `.edm/mfg-workspace.toml` with hashes and `parts/<N>/mfg-lock.toml`. A non-empty folder or a SolidCraft workspace is refused; the same folder again just returns its 3MF. `open_in_prusaslicer` resolves `ProjectConfig::prusaslicer`, else a `.desktop` entry matching prusaslicer/prusa-slicer (flatpak too), else `prusa-slicer`/`PrusaSlicer` on `PATH`, and starts it detached. `mfg_checkin(folder)` stores new or changed `.3mf/.gcode/.bgcode/.stl` files as the next iteration, skips unchanged ones (no change → nothing stored), hints when no G-code is in the folder, and releases the lock. If the data changed meanwhile it asks to check out again.
-- GUI: ribbon tab **Manufacturing** (New mfg revision, Add files, Order items | Open in PrusaSlicer, Check in, Work folder | Release, Revise, Verify, Mfg release form, Add after release) and detail tab **Manufacturing** (revision combo with state and engineering base, warnings for an obsolete engineering base and for assembly parts without manufacturing release, files with Open/Remove, addenda, an editable order item table saved with **Save order items**). Parts with manufacturing data show a small factory icon in the list. Settings has the PrusaSlicer path.
+- GUI: ribbon tab **Make** (New mfg revision, Add files, Order items | Open in PrusaSlicer, Check in, Work folder | Release, Revise, Verify, Mfg release form, Add after release) and detail tab **Manufacturing** (revision combo with state and engineering base, warnings for an obsolete engineering base and for assembly parts without manufacturing release, files with Open/Remove, addenda, an editable order item table saved with **Save order items**). Parts with manufacturing data show a small factory icon in the list. Settings has the PrusaSlicer path.
 
 ## 6. SolidCraft Integration (`src/core/scfile.rs`, `src/core/solidcraft.rs`)
 
@@ -386,26 +386,27 @@ If `solidcraft-cli` is missing or fails, previews are skipped with a warning. Th
 ### 8.1 Structure
 
 `EdmApp` implements `eframe::App`. Layout:
-- **Top**: Ribbon toolbar (tabs: Project, Part, Workspace, Manufacturing, View)
+- **Top**: Ribbon toolbar (tabs: Project, Design, Make, View)
 - **Left**: Part list (tree or flat list, category filter)
 - **Right**: Detail tabs (Info, Files, History, BOM, Where used, Manufacturing, Viewer)
 
 ### 8.2 Ribbon
 
-Five tabs, each with labelled groups of large icon buttons:
-- **Project**: New, Open, Refresh, Save baseline, Settings
-- **Part**: New part, New assembly, Import STEP, Add files, Add after release, Revise, Roll back, Release, Update parts, Other projects (Use from project, Switch release, Sync states), Delete
-- **Workspace**: Check out, Add to workspace, Check in, Remove from workspace, Status, Open folder
-- **Manufacturing**: New mfg revision, Add files, Order items, Open in PrusaSlicer, Check in, Work folder, Release, Revise, Verify, Mfg release form, Add after release (see 5.12)
+Four tabs (`RibbonTab`), each with labelled groups of large icon buttons. They follow the product flow design -> make (-> build, reserved for assembly work later):
+- **Project**: New, Open, Refresh | Workspace (Set workspace, Configuration, Open folder, Status) | Check out / in (Check out, Add to workspace, Check in, Remove from workspace) | Save baseline | Settings, and the current workspace
+- **Design** (engineering): New part, New assembly, Import STEP, Add files, Add after release, Revise, Roll back, Release, Update parts, Other projects (Use from project, Switch release, Sync states), Delete, Open in SolidCraft
+- **Make** (manufacturing & procuring): New mfg revision, Add files, Order items, Open in PrusaSlicer, Check in, Work folder, Release, Revise, Verify, Mfg release form, Add after release (see 5.12)
 - **View**: ISO image, Interactive 3D, Reset view, Export BOM (CSV)
 
-Buttons are enabled/disabled based on context (`Enabled` struct). Configuration selector (Latest, Latest released, Baseline) is on the Workspace tab.
+Buttons are enabled/disabled based on context (`Enabled` struct). Configuration selector (Latest, Latest released, Baseline) is on the Project tab.
+
+**Settings dialog** (`SettingsDialog`): your name, GPG key, SolidCraft app command (Choose…, **Use found** takes the desktop entry's `Exec`; empty = detect at each start, so a new SolidCraft version is picked up), SolidCraft CLI, PrusaSlicer.
 
 ### 8.3 Part List
 
 Two views, toggled by **List** / **Structure** buttons:
 - **List**: All parts sorted by number.
-- **Structure**: Product tree from the BOM of each assembly's revision in the **configuration chosen on the Workspace tab** (`PartRow::shown`, via `workspace::select_revision`; `PartRow::latest` is still used for Revise/Release). Changing the configuration reloads the rows (`shown_configuration`). Parts without a revision in the configuration are greyed with "—". Parts before sub-assemblies at every level (`structure_order`), each group by number. Quantities shown for ×2 and above. Parts used by multiple assemblies appear under each. Cycles are detected and stopped.
+- **Structure**: Product tree from the BOM of each assembly's revision in the **configuration chosen on the Project tab** (`PartRow::shown`, via `workspace::select_revision`; `PartRow::latest` is still used for Revise/Release). Changing the configuration reloads the rows (`shown_configuration`). Parts without a revision in the configuration are greyed with "—". Parts before sub-assemblies at every level (`structure_order`), each group by number. Quantities shown for ×2 and above. Parts used by multiple assemblies appear under each. Cycles are detected and stopped.
 
 Each row has an icon (part/assembly), number, name, revision, quantity, a green check (`Icon::Released`, `assets/icons/released.svg`) when the shown revision is Released, lock indicator, and a blue external-link icon (`Icon::ExternalProject`) for parts from another project. Right-click menu provides all actions. Double-click opens in SolidCraft.
 
@@ -442,7 +443,7 @@ All commands take the project path as the first argument (except `status` which 
 | Command | Purpose |
 |---|---|
 | `init <project> --name --prefix --digits --solidcraft` | Create a new project |
-| `settings <project> [--name --user --gpg-key --prusaslicer]` | Show or change project settings |
+| `settings <project> [--name --user --gpg-key --prusaslicer --solidcraft-app --solidcraft-cli]` | Show or change project settings (empty value clears; empty app = detect) |
 | `new <project> <name> --kind --stem --description [--category] --files` | Create a new part/assembly |
 | `add <project> <number> <files...>` | Add files to the latest InWork revision |
 | `revise <project> <number> --comment` | Start a new major revision; assemblies above get new revisions too |

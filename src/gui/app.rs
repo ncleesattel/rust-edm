@@ -44,10 +44,12 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RibbonTab {
+    /// Project, workspace, baselines and settings.
     Project,
-    Part,
-    Workspace,
-    Manufacturing,
+    /// Engineering: parts, assemblies and their revisions.
+    Design,
+    /// Manufacturing & procuring.
+    Make,
     View,
 }
 
@@ -302,10 +304,16 @@ struct SwitchReleaseDialog {
     error: Option<String>,
 }
 
-/// Project settings that matter for releases: the recorded user name and the signing key.
+/// Project settings: the recorded user name, the signing key and the programs to start.
 struct SettingsDialog {
     user: String,
     gpg_key: String,
+    /// SolidCraft desktop application command line; found through its desktop entry when empty.
+    solidcraft_app: String,
+    /// What the desktop entry gives.
+    solidcraft_found: Option<String>,
+    /// SolidCraft command line tool (previews, assemblies).
+    solidcraft_cli: String,
     /// PrusaSlicer command line; found automatically when empty.
     prusaslicer: String,
     /// What automatic detection finds.
@@ -1420,6 +1428,9 @@ impl EdmApp {
                 self.settings = Some(SettingsDialog {
                     user: project.config.user.clone(),
                     gpg_key: project.config.gpg_key.clone(),
+                    solidcraft_app: project.config.solidcraft_app.clone(),
+                    solidcraft_found: detect_app(),
+                    solidcraft_cli: project.config.solidcraft_cli.clone(),
                     prusaslicer: project.config.prusaslicer.clone(),
                     prusaslicer_found: slicer::detect_prusaslicer(),
                     keys: release::secret_keys().map_err(|error| format!("{error:#}")),
@@ -1567,9 +1578,8 @@ impl EdmApp {
         ui.horizontal(|ui| {
             for (tab, title) in [
                 (RibbonTab::Project, "Project"),
-                (RibbonTab::Part, "Part"),
-                (RibbonTab::Workspace, "Workspace"),
-                (RibbonTab::Manufacturing, "Manufacturing"),
+                (RibbonTab::Design, "Design"),
+                (RibbonTab::Make, "Make"),
                 (RibbonTab::View, "View"),
             ] {
                 let text = egui::RichText::new(title).size(14.0);
@@ -1610,6 +1620,49 @@ impl EdmApp {
                         Action::Refresh,
                     );
                 });
+                ribbon::group(ui, "Workspace", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::Workspace, "Set workspace", on.project, "Choose the workspace folder that SolidCraft works in"),
+                        Action::ChooseWorkspace,
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("Configuration").small());
+                        configuration_combo(
+                            ui,
+                            "configuration",
+                            180.0,
+                            &mut self.configuration,
+                            &self.baselines,
+                            &self.releases,
+                        );
+                        push(
+                            ribbon::small_button(ui, Icon::OpenFolder, "Open folder", on.workspace, "Show the workspace folder in the file manager"),
+                            Action::OpenWorkspaceFolder,
+                        );
+                        push(
+                            ribbon::small_button(ui, Icon::Status, "Status", on.workspace, "List modified and new files in the workspace"),
+                            Action::Status,
+                        );
+                    });
+                });
+                ribbon::group(ui, "Check out / in", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::CheckOut, "Check out", on.part && !on.checked_out_here, "Copy the part and its children to the workspace and lock it for editing"),
+                        Action::CheckOut,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::AddToWorkspace, "Add to workspace", on.part, "Copy the part to the workspace without locking it, e.g. to use it in a new assembly"),
+                        Action::AddToWorkspace,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::CheckIn, "Check in", on.workspace, "Store changed files and register new SolidCraft files as parts"),
+                        Action::CheckIn,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::RemoveFromWorkspace, "Remove from workspace", on.in_workspace, "Remove the part's files from the workspace and release its lock; it stays in the project"),
+                        Action::RemoveFromWorkspace,
+                    );
+                });
                 ribbon::group(ui, "Baselines", |ui| {
                     push(
                         ribbon::large_button(ui, Icon::Baseline, "Save baseline", on.workspace, "Freeze the revisions in the current workspace under a name"),
@@ -1618,12 +1671,24 @@ impl EdmApp {
                 });
                 ribbon::group(ui, "Settings", |ui| {
                     push(
-                        ribbon::large_button(ui, Icon::Settings, "Settings", on.project, "Your name for the history and release forms, and the GPG key that signs releases"),
+                        ribbon::large_button(ui, Icon::Settings, "Settings", on.project, "Your name for the history and release forms, the GPG key that signs releases, and the SolidCraft and PrusaSlicer commands"),
                         Action::ProjectSettings,
                     );
                 });
+                ui.vertical(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Current workspace").small().weak());
+                    ui.label(
+                        self.workspace
+                            .as_ref()
+                            .map_or("(none chosen)".to_owned(), |path| path.display().to_string()),
+                    );
+                    if on.locked && !on.checked_out_here {
+                        ui.label(egui::RichText::new("Selected part is checked out to another workspace").small().color(egui::Color32::from_rgb(230, 81, 0)));
+                    }
+                });
             }
-            RibbonTab::Part => {
+            RibbonTab::Design => {
                 ribbon::group(ui, "Create", |ui| {
                     push(
                         ribbon::large_button(ui, Icon::PartNew, "New part", on.project, "Create a part from a SolidCraft file and optional documents"),
@@ -1686,75 +1751,12 @@ impl EdmApp {
                 });
                 ribbon::group(ui, "SolidCraft", |ui| {
                     push(
-                        ribbon::large_button(ui, Icon::OpenSolidCraft, "Open in SolidCraft", on.part, "Open the selected part in SolidCraft"),
-                        Action::OpenInSolidCraft,
-                    );
-                });
-            }
-            RibbonTab::Workspace => {
-                ribbon::group(ui, "Workspace", |ui| {
-                    push(
-                        ribbon::large_button(ui, Icon::Workspace, "Set workspace", on.project, "Choose the workspace folder that SolidCraft works in"),
-                        Action::ChooseWorkspace,
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Configuration").small());
-                        configuration_combo(
-                            ui,
-                            "configuration",
-                            180.0,
-                            &mut self.configuration,
-                            &self.baselines,
-                            &self.releases,
-                        );
-                        push(
-                            ribbon::small_button(ui, Icon::OpenFolder, "Open folder", on.workspace, "Show the workspace folder in the file manager"),
-                            Action::OpenWorkspaceFolder,
-                        );
-                        push(
-                            ribbon::small_button(ui, Icon::Status, "Status", on.workspace, "List modified and new files in the workspace"),
-                            Action::Status,
-                        );
-                    });
-                });
-                ribbon::group(ui, "Check out / in", |ui| {
-                    push(
-                        ribbon::large_button(ui, Icon::CheckOut, "Check out", on.part && !on.checked_out_here, "Copy the part and its children to the workspace and lock it for editing"),
-                        Action::CheckOut,
-                    );
-                    push(
-                        ribbon::large_button(ui, Icon::AddToWorkspace, "Add to workspace", on.part, "Copy the part to the workspace without locking it, e.g. to use it in a new assembly"),
-                        Action::AddToWorkspace,
-                    );
-                    push(
-                        ribbon::large_button(ui, Icon::CheckIn, "Check in", on.workspace, "Store changed files and register new SolidCraft files as parts"),
-                        Action::CheckIn,
-                    );
-                    push(
-                        ribbon::large_button(ui, Icon::RemoveFromWorkspace, "Remove from workspace", on.in_workspace, "Remove the part's files from the workspace and release its lock; it stays in the project"),
-                        Action::RemoveFromWorkspace,
-                    );
-                });
-                ribbon::group(ui, "SolidCraft", |ui| {
-                    push(
                         ribbon::large_button(ui, Icon::OpenSolidCraft, "Open in SolidCraft", on.part, "Open the workspace copy, or check out / open read-only"),
                         Action::OpenInSolidCraft,
                     );
                 });
-                ui.vertical(|ui| {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Current workspace").small().weak());
-                    ui.label(
-                        self.workspace
-                            .as_ref()
-                            .map_or("(none chosen)".to_owned(), |path| path.display().to_string()),
-                    );
-                    if on.locked && !on.checked_out_here {
-                        ui.label(egui::RichText::new("Selected part is checked out to another workspace").small().color(egui::Color32::from_rgb(230, 81, 0)));
-                    }
-                });
             }
-            RibbonTab::Manufacturing => {
+            RibbonTab::Make => {
                 ribbon::group(ui, "Manufacturing data", |ui| {
                     push(
                         ribbon::large_button(ui, Icon::Manufacturing, "New mfg revision", on.mfg_new, "Start manufacturing data (M1.1), or its next revision, on a released engineering revision"),
@@ -2441,6 +2443,43 @@ impl EdmApp {
                         }
                     });
                     ui.end_row();
+                    ui.label("SolidCraft app");
+                    ui.vertical(|ui| {
+                        let hint = dialog.solidcraft_found.clone().unwrap_or_else(|| "solidcraft %F".to_owned());
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut dialog.solidcraft_app).hint_text(hint).desired_width(260.0))
+                                .on_hover_text("Command that starts the SolidCraft desktop application (e.g. a new AppImage version); the file is added at the end. Found through its desktop entry when empty");
+                            if ui.button("Choose…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().set_title("SolidCraft program").pick_file() {
+                                    dialog.solidcraft_app = path.display().to_string();
+                                }
+                            }
+                            if ui
+                                .add_enabled(dialog.solidcraft_found.is_some(), egui::Button::new("Use found"))
+                                .on_hover_text("Take the command of the installed desktop entry")
+                                .clicked()
+                            {
+                                dialog.solidcraft_app = dialog.solidcraft_found.clone().unwrap_or_default();
+                            }
+                        });
+                        let found = match &dialog.solidcraft_found {
+                            Some(found) => format!("Found: {found}"),
+                            None => "No SolidCraft desktop entry found".to_owned(),
+                        };
+                        ui.label(egui::RichText::new(found).small().weak());
+                    });
+                    ui.end_row();
+                    ui.label("SolidCraft CLI");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut dialog.solidcraft_cli).hint_text("solidcraft-cli").desired_width(260.0))
+                            .on_hover_text("Command line tool that renders previews and builds assemblies; solidcraft-cli when empty");
+                        if ui.button("Choose…").clicked() {
+                            if let Some(path) = rfd::FileDialog::new().set_title("SolidCraft command line tool").pick_file() {
+                                dialog.solidcraft_cli = path.display().to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
                     ui.label("PrusaSlicer");
                     ui.vertical(|ui| {
                         let hint = dialog.prusaslicer_found.clone().unwrap_or_else(|| "prusa-slicer".to_owned());
@@ -2490,6 +2529,11 @@ impl EdmApp {
         config.user = dialog.user.trim().to_owned();
         config.gpg_key = dialog.gpg_key.trim().to_owned();
         config.prusaslicer = dialog.prusaslicer.trim().to_owned();
+        config.solidcraft_app = dialog.solidcraft_app.trim().to_owned();
+        config.solidcraft_cli = match dialog.solidcraft_cli.trim() {
+            "" => ProjectConfig::default().solidcraft_cli,
+            command => command.to_owned(),
+        };
         match project.save_config(config) {
             Ok(()) => self.message = format!("Saved the project settings; recording changes as {}", project.user()),
             Err(error) => {

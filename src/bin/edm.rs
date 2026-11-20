@@ -65,6 +65,12 @@ enum Command {
         /// PrusaSlicer program (command line); empty finds it automatically
         #[arg(long)]
         prusaslicer: Option<String>,
+        /// SolidCraft desktop application (command line); empty finds it through its .desktop entry
+        #[arg(long)]
+        solidcraft_app: Option<String>,
+        /// SolidCraft command line tool; empty means solidcraft-cli
+        #[arg(long)]
+        solidcraft_cli: Option<String>,
     },
     /// List the GPG secret keys that can sign release manifests
     GpgKeys,
@@ -459,10 +465,26 @@ fn run() -> Result<()> {
             user,
             gpg_key,
             prusaslicer,
+            solidcraft_app,
+            solidcraft_cli,
         } => {
             let mut project = Project::open(project)?;
             let mut config = project.config.clone();
-            let changed = name.is_some() || user.is_some() || gpg_key.is_some() || prusaslicer.is_some();
+            let changed = name.is_some()
+                || user.is_some()
+                || gpg_key.is_some()
+                || prusaslicer.is_some()
+                || solidcraft_app.is_some()
+                || solidcraft_cli.is_some();
+            if let Some(command) = solidcraft_app {
+                config.solidcraft_app = command.trim().to_owned();
+            }
+            if let Some(command) = solidcraft_cli {
+                config.solidcraft_cli = match command.trim() {
+                    "" => ProjectConfig::default().solidcraft_cli,
+                    command => command.to_owned(),
+                };
+            }
             if let Some(command) = prusaslicer {
                 config.prusaslicer = command.trim().to_owned();
             }
@@ -486,6 +508,15 @@ fn run() -> Result<()> {
                 "gpg_key   {}",
                 if config.gpg_key.is_empty() { "(none: releases are unsigned)" } else { &config.gpg_key }
             );
+            println!(
+                "solidcraft_app {}",
+                if config.solidcraft_app.is_empty() {
+                    detect_app().map_or("(not found)".to_owned(), |found| format!("(found: {found})"))
+                } else {
+                    config.solidcraft_app.clone()
+                }
+            );
+            println!("solidcraft_cli {}", config.solidcraft_cli);
             println!(
                 "prusaslicer {}",
                 if config.prusaslicer.is_empty() {
