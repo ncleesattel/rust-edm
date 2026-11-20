@@ -4,8 +4,10 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use rust_edm::core::{
     ParentUpdate, PartKind, Project, ProjectConfig,
+    OrderItem, addenda,
     demo::create_telescope_demo,
-    external,
+    manufacturing,
+    external, slicer,
     history::local_time,
     release,
     solidcraft::{detect_app, generate_previews, open_in_app, resolve_app},
@@ -60,6 +62,9 @@ enum Command {
         user: Option<String>,
         #[arg(long)]
         gpg_key: Option<String>,
+        /// PrusaSlicer program (command line); empty finds it automatically
+        #[arg(long)]
+        prusaslicer: Option<String>,
     },
     /// List the GPG secret keys that can sign release manifests
     GpgKeys,
@@ -89,6 +94,9 @@ enum Command {
         stem: String,
         #[arg(long, default_value = "")]
         description: String,
+        /// Category tag, e.g. tool or rig
+        #[arg(long, default_value = "")]
+        category: String,
         #[arg(long, num_args = 0..)]
         files: Vec<PathBuf>,
     },
@@ -96,6 +104,118 @@ enum Command {
         project: PathBuf,
         number: String,
         files: Vec<PathBuf>,
+    },
+    /// Add files to a released revision without revising it; they are marked "added after release"
+    Addendum {
+        project: PathBuf,
+        number: String,
+        revision: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Why the files were added
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Start manufacturing data (M1.1) based on a released engineering revision
+    MfgNew {
+        project: PathBuf,
+        number: String,
+        /// The released engineering revision, e.g. A.1
+        engineering: String,
+        #[arg(long, default_value = "")]
+        comment: String,
+    },
+    /// Add STL, GCODE, 3MF, STEP or other files to the in-work manufacturing revision
+    MfgAdd {
+        project: PathBuf,
+        number: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Remove a file from the in-work manufacturing revision
+    MfgRemove {
+        project: PathBuf,
+        number: String,
+        file: String,
+    },
+    /// Add an order item (standard part, supplier order number) to the in-work manufacturing revision, or remove one
+    MfgOrder {
+        project: PathBuf,
+        number: String,
+        #[arg(long, default_value = "")]
+        supplier: String,
+        #[arg(long, default_value = "")]
+        order_number: String,
+        /// Standard designation, e.g. "DIN 912 M3x8"
+        #[arg(long, default_value = "")]
+        standard: String,
+        #[arg(long, default_value_t = 1)]
+        qty: u32,
+        #[arg(long, default_value = "")]
+        url: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Remove order item N (1-based, as listed by mfg-show) instead of adding one
+        #[arg(long)]
+        remove: Option<usize>,
+    },
+    /// Start the next manufacturing revision (M2.1) after a manufacturing release
+    MfgRevise {
+        project: PathBuf,
+        number: String,
+        /// Base it on another released engineering revision, e.g. B.1
+        #[arg(long)]
+        engineering: Option<String>,
+        #[arg(long, default_value = "")]
+        comment: String,
+    },
+    /// Show the manufacturing revisions, files and order items of a part
+    MfgShow {
+        project: PathBuf,
+        number: String,
+    },
+    /// Release the in-work manufacturing revision (its engineering revision must be released)
+    MfgRelease {
+        project: PathBuf,
+        number: String,
+        /// The manufacturing revision, e.g. M1.2 (default: the latest)
+        revision: Option<String>,
+    },
+    /// Check a released manufacturing revision against its manifest and signature
+    MfgVerify {
+        project: PathBuf,
+        number: String,
+        revision: String,
+    },
+    /// Write (or rewrite) the release form, manifest and signature of a released manufacturing revision
+    MfgReleaseForm {
+        project: PathBuf,
+        number: String,
+        revision: String,
+    },
+    /// Copy the manufacturing 3MF (or the engineering model.3mf) into a work folder for PrusaSlicer and lock it
+    MfgCheckout {
+        project: PathBuf,
+        number: String,
+        folder: PathBuf,
+        /// Start PrusaSlicer on the 3MF
+        #[arg(long)]
+        open: bool,
+    },
+    /// Store the new or changed 3MF/GCODE/BGCODE/STL files of a work folder as the next manufacturing iteration
+    MfgCheckin {
+        project: PathBuf,
+        folder: PathBuf,
+    },
+    /// Add files to a released manufacturing revision; they are marked "added after release"
+    MfgAddendum {
+        project: PathBuf,
+        number: String,
+        revision: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long, default_value = "")]
+        note: String,
     },
     Revise {
         project: PathBuf,
@@ -130,6 +250,16 @@ enum Command {
         /// latest, released, baseline:<name> or release:<top number>:<revision>, e.g. release:TEL-0008:A
         #[arg(long, default_value = "latest")]
         config: String,
+        /// Only parts with this category, e.g. tool or rig
+        #[arg(long, default_value = "")]
+        category: String,
+    },
+    /// Set the category of a part, e.g. tool or rig; an empty value clears it
+    Category {
+        project: PathBuf,
+        number: String,
+        #[arg(default_value = "")]
+        category: String,
     },
     /// List the releases of the top-level assemblies, usable as --config release:<number>:<revision>
     Releases {
@@ -318,6 +448,7 @@ fn run() -> Result<()> {
                 solidcraft_app: solidcraft_app.or_else(detect_app).unwrap_or_default(),
                 user,
                 gpg_key,
+                prusaslicer: String::new(),
             };
             Project::initialize(&project, config)?;
             println!("Initialized project at {}", project.display());
@@ -327,10 +458,14 @@ fn run() -> Result<()> {
             name,
             user,
             gpg_key,
+            prusaslicer,
         } => {
             let mut project = Project::open(project)?;
             let mut config = project.config.clone();
-            let changed = name.is_some() || user.is_some() || gpg_key.is_some();
+            let changed = name.is_some() || user.is_some() || gpg_key.is_some() || prusaslicer.is_some();
+            if let Some(command) = prusaslicer {
+                config.prusaslicer = command.trim().to_owned();
+            }
             if let Some(name) = name {
                 config.name = name;
             }
@@ -350,6 +485,15 @@ fn run() -> Result<()> {
             println!(
                 "gpg_key   {}",
                 if config.gpg_key.is_empty() { "(none: releases are unsigned)" } else { &config.gpg_key }
+            );
+            println!(
+                "prusaslicer {}",
+                if config.prusaslicer.is_empty() {
+                    slicer::detect_prusaslicer()
+                        .map_or("(not found)".to_owned(), |found| format!("(found: {found})"))
+                } else {
+                    config.prusaslicer.clone()
+                }
             );
         }
         Command::GpgKeys => {
@@ -397,6 +541,9 @@ fn run() -> Result<()> {
             for problem in &report.problems {
                 println!("  problem: {problem}");
             }
+            for info in &report.info {
+                println!("  info: {info}");
+            }
             println!("{}", report.summary());
             if !report.ok() {
                 process::exit(2);
@@ -408,6 +555,7 @@ fn run() -> Result<()> {
             kind,
             stem,
             description,
+            category,
             files,
         } => {
             let project = Project::open(project)?;
@@ -415,7 +563,10 @@ fn run() -> Result<()> {
                 Kind::Part => PartKind::Part,
                 Kind::Assembly => PartKind::Assembly,
             };
-            let part = project.create_part(&name, kind, &stem, &description, &files)?;
+            let mut part = project.create_part(&name, kind, &stem, &description, &files)?;
+            if !category.trim().is_empty() {
+                part = project.set_category(&part.number, &category)?;
+            }
             println!("Created {} {} at revision A.1", part.number, part.name);
         }
         Command::ImportStep {
@@ -468,6 +619,209 @@ fn run() -> Result<()> {
         } => {
             let revision = Project::open(project)?.add_files(&number, &files)?;
             println!("Updated {} {}", number, revision.id);
+        }
+        Command::Addendum {
+            project,
+            number,
+            revision,
+            files,
+            note,
+        } => {
+            let project = Project::open(project)?;
+            for item in addenda::add_addenda(&project, &number, &revision, &files, &note)? {
+                println!("Added {} to {number} {revision} (added after release)", item.name);
+            }
+        }
+        Command::MfgNew {
+            project,
+            number,
+            engineering,
+            comment,
+        } => {
+            let revision = manufacturing::create_mfg(&Project::open(project)?, &number, &engineering, &comment)?;
+            println!("Started {number} {} based on {}", revision.id, revision.engineering);
+        }
+        Command::MfgAdd {
+            project,
+            number,
+            files,
+        } => {
+            let revision = manufacturing::add_mfg_files(&Project::open(project)?, &number, &files)?;
+            println!("Updated {number} {} ({} file(s))", revision.id, revision.files.len());
+        }
+        Command::MfgRemove {
+            project,
+            number,
+            file,
+        } => {
+            let revision = manufacturing::remove_mfg_file(&Project::open(project)?, &number, &file)?;
+            println!("Removed {file} from {number} {}", revision.id);
+        }
+        Command::MfgOrder {
+            project,
+            number,
+            supplier,
+            order_number,
+            standard,
+            qty,
+            url,
+            note,
+            remove,
+        } => {
+            let project = Project::open(project)?;
+            let revision = match remove {
+                Some(index) => {
+                    anyhow::ensure!(index >= 1, "order items are numbered from 1");
+                    manufacturing::remove_order_item(&project, &number, index - 1)?
+                }
+                None => manufacturing::add_order_item(
+                    &project,
+                    &number,
+                    OrderItem {
+                        supplier,
+                        order_number,
+                        standard,
+                        qty,
+                        url,
+                        note,
+                    },
+                )?,
+            };
+            println!("{number} {} has {} order item(s)", revision.id, revision.order_items.len());
+        }
+        Command::MfgRevise {
+            project,
+            number,
+            engineering,
+            comment,
+        } => {
+            let revision =
+                manufacturing::revise_mfg(&Project::open(project)?, &number, engineering.as_deref(), &comment)?;
+            println!("Started {number} {} based on {}", revision.id, revision.engineering);
+        }
+        Command::MfgShow { project, number } => {
+            let project = Project::open(project)?;
+            let revisions = manufacturing::mfg_revisions(&project, &number)?;
+            if revisions.is_empty() {
+                println!("{number} has no manufacturing data yet (mfg-new starts it from a released revision)");
+            }
+            if let Some(folder) = manufacturing::mfg_lock_owner(&project, &number) {
+                println!("Checked out to {}", folder.display());
+            }
+            for revision in &revisions {
+                let engineering = project
+                    .revision(&number, &revision.engineering)
+                    .map(|eng| format!("{:?}", eng.state))
+                    .unwrap_or_else(|_| "missing".to_owned());
+                println!(
+                    "  {} {:?}  based on {} ({engineering})  {}",
+                    revision.id, revision.state, revision.engineering, revision.comment
+                );
+                for file in &revision.files {
+                    println!("    {}  {}", file.name, &file.sha256[..file.sha256.len().min(12)]);
+                }
+                for (index, item) in revision.order_items.iter().enumerate() {
+                    println!(
+                        "    order {}: {} × {} {} {}{}{}",
+                        index + 1,
+                        item.qty,
+                        item.standard,
+                        item.supplier,
+                        item.order_number,
+                        if item.url.is_empty() { String::new() } else { format!("  {}", item.url) },
+                        if item.note.is_empty() { String::new() } else { format!("  ({})", item.note) }
+                    );
+                }
+            }
+        }
+        Command::MfgRelease {
+            project,
+            number,
+            revision,
+        } => {
+            let project = Project::open(project)?;
+            let revision = match revision {
+                Some(revision) => revision,
+                None => manufacturing::latest_mfg(&project, &number)?
+                    .with_context(|| format!("{number} has no manufacturing revision"))?
+                    .id,
+            };
+            let outcome = manufacturing::release_mfg(&project, &number, &revision)?;
+            println!(
+                "Released {number} {} (based on {})",
+                outcome.revision.id, outcome.revision.engineering
+            );
+            for warning in &outcome.warnings {
+                eprintln!("warning: {warning}");
+            }
+            print_release_record(&outcome.record);
+        }
+        Command::MfgVerify {
+            project,
+            number,
+            revision,
+        } => {
+            let report = release::verify_mfg_release(&Project::open(project)?, &number, &revision)?;
+            for problem in &report.problems {
+                println!("  problem: {problem}");
+            }
+            for info in &report.info {
+                println!("  info: {info}");
+            }
+            println!("{}", report.summary());
+            if !report.ok() {
+                process::exit(2);
+            }
+        }
+        Command::MfgReleaseForm {
+            project,
+            number,
+            revision,
+        } => {
+            let record = release::write_mfg_release_record(&Project::open(project)?, &number, &revision)?;
+            print_release_record(&Ok(record));
+        }
+        Command::MfgCheckout {
+            project,
+            number,
+            folder,
+            open,
+        } => {
+            let project = Project::open(project)?;
+            let model = slicer::mfg_checkout(&project, &number, &folder)?;
+            println!("Checked out {number} to {}", folder.display());
+            println!("Open {} in PrusaSlicer, save the project and export the G-code into that folder, then run mfg-checkin", model.display());
+            if open {
+                slicer::open_in_prusaslicer(&project, &model)?;
+                println!("Opened in PrusaSlicer");
+            }
+        }
+        Command::MfgCheckin { project, folder } => {
+            let checkin = slicer::mfg_checkin(&Project::open(project)?, &folder)?;
+            match &checkin.revision {
+                Some(revision) => println!(
+                    "Stored {} {}: {}",
+                    checkin.number,
+                    revision.id,
+                    checkin.stored.join(", ")
+                ),
+                None => println!("No changes in {}; nothing stored", folder.display()),
+            }
+            for hint in &checkin.hints {
+                eprintln!("hint: {hint}");
+            }
+        }
+        Command::MfgAddendum {
+            project,
+            number,
+            revision,
+            files,
+            note,
+        } => {
+            let project = Project::open(project)?;
+            for item in manufacturing::add_mfg_addenda(&project, &number, &revision, &files, &note)? {
+                println!("Added {} to {number} {revision} (added after release)", item.name);
+            }
         }
         Command::Revise {
             project,
@@ -524,11 +878,23 @@ fn run() -> Result<()> {
                 print_release_record(&outcome.record);
             }
         }
-        Command::List { project, config } => {
+        Command::List {
+            project,
+            config,
+            category,
+        } => {
             let project = Project::open(project)?;
             for part in project.list_parts()? {
+                if !part.has_category(&category) {
+                    continue;
+                }
+                let tag = if part.category.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", part.category)
+                };
                 let Ok(revision) = select_revision(&project, &part.number, &config) else {
-                    println!("{}  {}  -", part.number, part.name);
+                    println!("{}  {}  -{tag}", part.number, part.name);
                     continue;
                 };
                 let from = part
@@ -537,9 +903,21 @@ fn run() -> Result<()> {
                     .map(|origin| format!("  (from {})", origin.project_name))
                     .unwrap_or_default();
                 println!(
-                    "{}  {}  {} {:?}{from}",
+                    "{}  {}  {} {:?}{from}{tag}",
                     part.number, part.name, revision.id, revision.state
                 );
+            }
+        }
+        Command::Category {
+            project,
+            number,
+            category,
+        } => {
+            let part = Project::open(project)?.set_category(&number, &category)?;
+            if part.category.is_empty() {
+                println!("{number} has no category now");
+            } else {
+                println!("{number} is now in category {}", part.category);
             }
         }
         Command::UseFrom {
@@ -644,6 +1022,9 @@ fn run() -> Result<()> {
                 "{} — {} ({:?})\n{}",
                 part.number, part.name, part.kind, part.description
             );
+            if !part.category.is_empty() {
+                println!("Category: {}", part.category);
+            }
             for revision in project.revisions(&number)? {
                 println!(
                     "  {} {:?}  {} file(s)  {}",
@@ -654,6 +1035,19 @@ fn run() -> Result<()> {
                 );
                 for child in project.effective_bom(&number, &revision)? {
                     println!("    {} × {}", child.number, child.qty);
+                }
+                for item in addenda::addenda(&project, &number, &revision.id)? {
+                    let note = if item.note.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {}", item.note)
+                    };
+                    println!(
+                        "    + {}  added after release by {} at {}{note}",
+                        item.name,
+                        item.user,
+                        local_time(&item.added)
+                    );
                 }
             }
         }

@@ -7,3 +7,17 @@ To make that happen, the old release structures must be available. That would ma
 Can you make it possible to create an assembly from assemblies of other vaults. That would require a where-used analysis.
 Also the release status of the imported assy is then controlled by the vault it resides in. However it should be possible to switch between available releases.
 5. In the STEP import there should be an option to collapse standard parts into one part, even if they are mirrored.
+
+6. [done: Manufacturing tab, core/manufacturing.rs] There needs to be a differentiation between Engineering and Manufacturing & Procuring.
+Once Engineering has created a release, Manufacturing can add files under a Manufacturing section. The files can be STL and GCODE for printing, STEP files for ordering at CNC shops or Standard Parts Numbers and the Reference Numbers for ordering these at Reichelt, Febrotec, etc.
+
+6a [done: PrusaSlicer work folder, core/slicer.rs] It would be great, if in the Manufacturing part, one could check out the engineering 3MF file and send it to Prusa Slicer.
+Work on it in Prusa Slicer and then save the edited 3MF and GCODE file back to rust-edm.
+
+6b [done: manufacturing release, form and verify] For Manufacturing & Procuring there then also needs to be a release process - which could be identical to the engineering release, with the caveat that manufacturing can only release based on an engineering release.
+
+6c [done: category tag, e.g. tool / rig] Manufacturing also may need tools and rigs, there should be a separate category for those - if required.
+
+8. [done: addenda, "added after release"] Engineering can release parts and assemblies with additional files like PDFs for reports and others.
+However after a release more information can become available that may need to be entered as well - without revising the part.
+Those files need a marker or note that they have been added after a release.

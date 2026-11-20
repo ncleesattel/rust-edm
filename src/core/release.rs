@@ -22,7 +22,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::history::{HistoryAction, HistoryEvent, local_time};
-use super::model::{PartKind, RevisionFile, RevisionState};
+use super::manufacturing as mfg;
+use super::model::{MfgRevision, OrderItem, PartKind, RevisionFile, RevisionState};
 use super::pdf::{Font, PAGE_HEIGHT, PAGE_WIDTH, PdfDocument, fit_text, wrap_text};
 use super::project::{Project, set_writable};
 
@@ -292,27 +293,7 @@ fn write_record_files(
     }
     fs::write(&manifest_path, manifest_text(&manifest)?)
         .with_context(|| format!("writing {}", manifest_path.display()))?;
-    let signing = if key.is_empty() {
-        Signing::Unsigned
-    } else {
-        match sign(&key, &manifest_path, &signature_path) {
-            Ok(()) => match check_signature(&manifest_path, &signature_path) {
-                SignatureCheck::Good {
-                    fingerprint,
-                    signer,
-                } => Signing::Signed {
-                    fingerprint,
-                    signer,
-                },
-                SignatureCheck::Bad(error) => Signing::Failed(error),
-                SignatureCheck::NotSigned => Signing::Failed("no signature was written".to_owned()),
-            },
-            Err(error) => {
-                let _ = fs::remove_file(&signature_path);
-                Signing::Failed(format!("{error:#}"))
-            }
-        }
-    };
+    let signing = sign_manifest(&key, &manifest_path, &signature_path);
     let manifest_sha256 = Project::hash_file(&manifest_path)?;
     let bytes = render_form(project, &manifest, &rows, &signing, &manifest_sha256)?;
     fs::write(&form_path, bytes).with_context(|| format!("writing {}", form_path.display()))?;
@@ -328,6 +309,30 @@ fn manifest_text(manifest: &ReleaseManifest) -> Result<String> {
         "# Release manifest written by rust-edm. Check the signature with\n#   gpg --verify {SIGNATURE_FILE} {MANIFEST_FILE}\n\n{}",
         toml::to_string_pretty(manifest)?
     ))
+}
+
+/// Signs a written manifest with `key` (unsigned when it is empty) and checks the signature.
+fn sign_manifest(key: &str, manifest_path: &Path, signature_path: &Path) -> Signing {
+    if key.is_empty() {
+        return Signing::Unsigned;
+    }
+    match sign(key, manifest_path, signature_path) {
+        Ok(()) => match check_signature(manifest_path, signature_path) {
+            SignatureCheck::Good {
+                fingerprint,
+                signer,
+            } => Signing::Signed {
+                fingerprint,
+                signer,
+            },
+            SignatureCheck::Bad(error) => Signing::Failed(error),
+            SignatureCheck::NotSigned => Signing::Failed("no signature was written".to_owned()),
+        },
+        Err(error) => {
+            let _ = fs::remove_file(signature_path);
+            Signing::Failed(format!("{error:#}"))
+        }
+    }
 }
 
 fn gpg_program() -> String {
@@ -461,6 +466,8 @@ pub struct VerifyReport {
     pub items: usize,
     pub files: usize,
     pub problems: Vec<String>,
+    /// Not problems: files added after the release (see [`super::addenda`]).
+    pub info: Vec<String>,
     pub signature: SignatureCheck,
 }
 
@@ -486,8 +493,13 @@ impl VerifyReport {
             } => format!("good signature by {signer} ({fingerprint})"),
             SignatureCheck::Bad(problem) => format!("BAD signature: {problem}"),
         };
+        let addenda = if self.info.is_empty() {
+            String::new()
+        } else {
+            format!("; {} file(s) added after release", self.info.len())
+        };
         format!(
-            "{} {}: {files}; {signature}",
+            "{} {}: {files}; {signature}{addenda}",
             self.number, self.revision
         )
     }
@@ -512,7 +524,9 @@ pub fn verify_release(project: &Project, number: &str, revision_id: &str) -> Res
         ));
     }
     let mut files = 0;
+    let mut info = Vec::new();
     for item in &manifest.items {
+        info.extend(super::addenda::addenda_info(project, &item.number, &item.revision));
         let revision = match project.revision(&item.number, &item.revision) {
             Ok(revision) => revision,
             Err(_) => {
@@ -557,6 +571,7 @@ pub fn verify_release(project: &Project, number: &str, revision_id: &str) -> Res
         items: manifest.items.len(),
         files,
         problems,
+        info,
         signature: check_signature(&manifest_path, &directory.join(SIGNATURE_FILE)),
     })
 }
@@ -570,6 +585,8 @@ const BOTTOM: f32 = 55.0;
 const CONTENT_WIDTH: f32 = PAGE_WIDTH - 2.0 * MARGIN;
 const ACCENT: [f32; 3] = [0.78, 0.89, 0.80];
 const HEADER_FILL: [f32; 3] = [0.88, 0.92, 0.89];
+/// Manufacturing forms get an amber title bar, so they are not mixed up with engineering ones.
+const MFG_ACCENT: [f32; 3] = [1.0, 0.88, 0.65];
 
 struct Layout {
     document: PdfDocument,
@@ -821,36 +838,7 @@ pub fn render_form(
             .text(MARGIN + label_width, layout.y, 9.5, Font::Regular, &value);
     }
     layout.y = layout.y.min(summary_top - picture_size) - 6.0;
-    let signature_lines = wrap_text(
-        &format!("Signature: {}", signing.describe()),
-        CONTENT_WIDTH - 12.0,
-        9.0,
-        Font::Bold,
-    );
-    let box_height = 14.0 * signature_lines.len() as f32 + 16.0;
-    let fill = match signing {
-        Signing::Signed { .. } => [0.85, 0.94, 0.86],
-        Signing::Unsigned => [0.93, 0.93, 0.93],
-        Signing::Failed(_) => [0.98, 0.88, 0.85],
-    };
-    layout
-        .document
-        .fill_rect(MARGIN, layout.y - box_height, CONTENT_WIDTH, box_height, fill);
-    for line in &signature_lines {
-        layout.y -= 14.0;
-        layout
-            .document
-            .text(MARGIN + 6.0, layout.y, 9.0, Font::Bold, line);
-    }
-    layout.y -= 12.0;
-    layout.document.text(
-        MARGIN + 6.0,
-        layout.y,
-        7.0,
-        Font::Mono,
-        &format!("{MANIFEST_FILE} SHA-256 {manifest_sha256}"),
-    );
-    layout.y -= 8.0;
+    draw_signature_box(&mut layout, signing, MANIFEST_FILE, manifest_sha256);
 
     // Structure.
     layout.heading("Released structure", 12.0);
@@ -1038,14 +1026,22 @@ pub fn render_form(
         ),
     }
 
-    // Footers, now that the page count is known.
+    draw_footers(
+        &mut layout,
+        &format!(
+            "Release form {} {} · {}",
+            manifest.number, manifest.revision, manifest.project
+        ),
+    );
+    layout.document.to_bytes()
+}
+
+/// Footers on every page, now that the page count is known.
+fn draw_footers(layout: &mut Layout, title: &str) {
     let pages = layout.document.page_count();
     let generated = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
     for page in 0..pages {
-        let left = format!(
-            "Release form {} {} · {} · generated {generated}",
-            manifest.number, manifest.revision, manifest.project
-        );
+        let left = format!("{title} · generated {generated}");
         layout.document.text_on(
             page,
             MARGIN,
@@ -1065,7 +1061,422 @@ pub fn render_form(
             &right,
         );
     }
+}
+
+/// The signature status box with the manifest checksum.
+fn draw_signature_box(layout: &mut Layout, signing: &Signing, manifest_name: &str, manifest_sha256: &str) {
+    let signature_lines = wrap_text(
+        &format!("Signature: {}", signing.describe()),
+        CONTENT_WIDTH - 12.0,
+        9.0,
+        Font::Bold,
+    );
+    let box_height = 14.0 * signature_lines.len() as f32 + 16.0;
+    let fill = match signing {
+        Signing::Signed { .. } => [0.85, 0.94, 0.86],
+        Signing::Unsigned => [0.93, 0.93, 0.93],
+        Signing::Failed(_) => [0.98, 0.88, 0.85],
+    };
+    layout.ensure(box_height + 4.0);
+    layout
+        .document
+        .fill_rect(MARGIN, layout.y - box_height, CONTENT_WIDTH, box_height, fill);
+    for line in &signature_lines {
+        layout.y -= 14.0;
+        layout
+            .document
+            .text(MARGIN + 6.0, layout.y, 9.0, Font::Bold, line);
+    }
+    layout.y -= 12.0;
+    layout.document.text(
+        MARGIN + 6.0,
+        layout.y,
+        7.0,
+        Font::Mono,
+        &format!("{manifest_name} SHA-256 {manifest_sha256}"),
+    );
+    layout.y -= 8.0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Manufacturing releases (see `core::manufacturing`)
+
+/// The record of a manufacturing release: what production uses, and which engineering release
+/// it is based on.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MfgReleaseManifest {
+    pub format: u32,
+    pub project: String,
+    pub number: String,
+    pub name: String,
+    /// The manufacturing revision, e.g. `M1.2`.
+    pub revision: String,
+    /// The engineering revision it is based on, e.g. `B.1`.
+    pub engineering: String,
+    /// SHA-256 of the engineering release manifest when it has one (ties both records together).
+    #[serde(default)]
+    pub engineering_manifest_sha256: String,
+    pub released_by: String,
+    pub released_at: String,
+    #[serde(default)]
+    pub signing_key: String,
+    #[serde(default, rename = "file")]
+    pub files: Vec<RevisionFile>,
+    #[serde(default, rename = "order_item")]
+    pub order_items: Vec<OrderItem>,
+}
+
+/// Writes `mfg-release-manifest.toml`, its signature (when the project has a `gpg_key`) and
+/// `mfg-release-form.pdf` into the folder of a released manufacturing revision. Existing
+/// record files are replaced; the folder and the files are read-only afterwards.
+pub fn write_mfg_release_record(project: &Project, number: &str, id: &str) -> Result<ReleaseRecord> {
+    let revision = mfg::mfg_revision(project, number, id)?;
+    ensure!(
+        revision.state != RevisionState::InWork,
+        "{number} {id} is not released"
+    );
+    let directory = mfg::mfg_revision_dir(project, number, id);
+    set_writable(&directory, true)?;
+    let result = write_mfg_record_files(project, number, &revision, &directory);
+    for name in [mfg::MFG_FORM_FILE, mfg::MFG_MANIFEST_FILE, mfg::MFG_SIGNATURE_FILE] {
+        let path = directory.join(name);
+        if path.is_file() {
+            let _ = set_writable(&path, false);
+        }
+    }
+    set_writable(&directory, false)?;
+    result
+}
+
+fn write_mfg_record_files(
+    project: &Project,
+    number: &str,
+    revision: &MfgRevision,
+    directory: &Path,
+) -> Result<ReleaseRecord> {
+    let part = project.part(number)?;
+    let released = project
+        .history(number)
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .find(|event| event.action == HistoryAction::MfgReleased && event.revision == revision.id);
+    let engineering_manifest = project
+        .revision_dir(number, &revision.engineering)
+        .join(MANIFEST_FILE);
+    let key = project.config.gpg_key.trim().to_owned();
+    let manifest = MfgReleaseManifest {
+        format: 1,
+        project: project.config.name.clone(),
+        number: number.to_owned(),
+        name: part.name.clone(),
+        revision: revision.id.clone(),
+        engineering: revision.engineering.clone(),
+        engineering_manifest_sha256: Project::hash_file(&engineering_manifest).unwrap_or_default(),
+        released_by: released.as_ref().map_or_else(|| project.user(), |event| event.user.clone()),
+        released_at: released.map_or_else(
+            || chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            |event| event.time,
+        ),
+        signing_key: key.clone(),
+        files: revision.files.clone(),
+        order_items: revision.order_items.clone(),
+    };
+    let manifest_path = directory.join(mfg::MFG_MANIFEST_FILE);
+    let signature_path = directory.join(mfg::MFG_SIGNATURE_FILE);
+    let form_path = directory.join(mfg::MFG_FORM_FILE);
+    for path in [&manifest_path, &signature_path, &form_path] {
+        if path.exists() {
+            set_writable(path, true)?;
+            fs::remove_file(path)?;
+        }
+    }
+    let text = format!(
+        "# Manufacturing release manifest written by rust-edm. Check the signature with\n#   gpg --verify {} {}\n\n{}",
+        mfg::MFG_SIGNATURE_FILE,
+        mfg::MFG_MANIFEST_FILE,
+        toml::to_string_pretty(&manifest)?
+    );
+    fs::write(&manifest_path, text).with_context(|| format!("writing {}", manifest_path.display()))?;
+    let signing = sign_manifest(&key, &manifest_path, &signature_path);
+    let manifest_sha256 = Project::hash_file(&manifest_path)?;
+    let bytes = render_mfg_form(project, &part.kind, &part.category, &manifest, &signing, &manifest_sha256)?;
+    fs::write(&form_path, bytes).with_context(|| format!("writing {}", form_path.display()))?;
+    Ok(ReleaseRecord {
+        form: form_path,
+        manifest: manifest_path,
+        signing,
+    })
+}
+
+/// Lays out the manufacturing release form.
+fn render_mfg_form(
+    project: &Project,
+    kind: &PartKind,
+    category: &str,
+    manifest: &MfgReleaseManifest,
+    signing: &Signing,
+    manifest_sha256: &str,
+) -> Result<Vec<u8>> {
+    let mut layout = Layout::new();
+    layout
+        .document
+        .fill_rect(MARGIN, TOP - 30.0, CONTENT_WIDTH, 30.0, MFG_ACCENT);
+    layout.document.text(
+        MARGIN + 10.0,
+        TOP - 21.0,
+        17.0,
+        Font::Bold,
+        "Manufacturing release form",
+    );
+    let project_label = fit_text(&manifest.project, 200.0, 10.0, Font::Regular);
+    let width = super::pdf::text_width(&project_label, 10.0, Font::Regular);
+    layout.document.text(
+        MARGIN + CONTENT_WIDTH - 10.0 - width,
+        TOP - 19.0,
+        10.0,
+        Font::Regular,
+        &project_label,
+    );
+    layout.y = TOP - 42.0;
+
+    let picture_size = 150.0;
+    let picture_x = MARGIN + CONTENT_WIDTH - picture_size;
+    let summary_top = layout.y;
+    draw_preview(
+        &mut layout,
+        &project
+            .revision_dir(&manifest.number, &manifest.engineering)
+            .join("iso.png"),
+        picture_x,
+        summary_top,
+        picture_size,
+    );
+    let engineering_state = project
+        .revision(&manifest.number, &manifest.engineering)
+        .map(|revision| state_label(&revision.state).to_owned())
+        .unwrap_or_else(|_| "missing".to_owned());
+    let mut fields: Vec<(&str, String)> = vec![
+        ("Part number", manifest.number.clone()),
+        ("Name", manifest.name.clone()),
+        ("Type", kind_label(kind).to_owned()),
+    ];
+    if !category.is_empty() {
+        fields.push(("Category", category.to_owned()));
+    }
+    fields.extend([
+        ("Mfg revision", manifest.revision.clone()),
+        (
+            "Based on",
+            format!("engineering {} ({engineering_state})", manifest.engineering),
+        ),
+        (
+            "Eng. manifest",
+            if manifest.engineering_manifest_sha256.is_empty() {
+                "none".to_owned()
+            } else {
+                short_hash(&manifest.engineering_manifest_sha256).to_owned()
+            },
+        ),
+        ("Released by", manifest.released_by.clone()),
+        ("Released at", local_time(&manifest.released_at)),
+        ("Project", manifest.project.clone()),
+    ]);
+    let label_width = 85.0;
+    let value_width = picture_x - MARGIN - label_width - 10.0;
+    for (label, value) in &fields {
+        layout.y -= 14.0;
+        layout.document.text(MARGIN, layout.y, 9.0, Font::Bold, label);
+        let value = fit_text(value, value_width, 9.5, Font::Regular);
+        layout
+            .document
+            .text(MARGIN + label_width, layout.y, 9.5, Font::Regular, &value);
+    }
+    layout.y = layout.y.min(summary_top - picture_size) - 6.0;
+    draw_signature_box(&mut layout, signing, mfg::MFG_MANIFEST_FILE, manifest_sha256);
+
+    layout.heading("Manufacturing files (SHA-256)", 12.0);
+    let files: Vec<Vec<String>> = manifest
+        .files
+        .iter()
+        .map(|file| vec![file.name.clone(), file.sha256.clone()])
+        .collect();
+    layout.table(
+        &[
+            column("File", 160.0, Font::Regular),
+            column("SHA-256", 345.0, Font::Mono),
+        ],
+        &files,
+        7.5,
+    );
+
+    layout.heading("Order items", 12.0);
+    let items: Vec<Vec<String>> = manifest
+        .order_items
+        .iter()
+        .map(|item| {
+            vec![
+                item.qty.to_string(),
+                item.standard.clone(),
+                item.supplier.clone(),
+                item.order_number.clone(),
+                if item.note.is_empty() { item.url.clone() } else { item.note.clone() },
+            ]
+        })
+        .collect();
+    layout.table(
+        &[
+            column("Qty", 30.0, Font::Regular),
+            column("Standard", 120.0, Font::Regular),
+            column("Supplier", 90.0, Font::Regular),
+            column("Order number", 110.0, Font::Regular),
+            column("Note / URL", 155.0, Font::Regular),
+        ],
+        &items,
+        8.0,
+    );
+
+    layout.heading("Manufacturing revisions", 12.0);
+    let revisions: Vec<Vec<String>> = mfg::mfg_revisions(project, &manifest.number)
+        .unwrap_or_default()
+        .into_iter()
+        .take_while(|revision| {
+            mfg::parse_mfg_id(&revision.id) <= mfg::parse_mfg_id(&manifest.revision)
+        })
+        .map(|revision| {
+            vec![
+                revision.id,
+                state_label(&revision.state).to_owned(),
+                revision.engineering,
+                local_time(&revision.created),
+                revision.comment,
+            ]
+        })
+        .collect();
+    layout.table(
+        &[
+            column("Rev", 40.0, Font::Regular),
+            column("State", 55.0, Font::Regular),
+            column("Eng.", 35.0, Font::Regular),
+            column("Created", 85.0, Font::Regular),
+            column("Comment", 290.0, Font::Regular),
+        ],
+        &revisions,
+        8.0,
+    );
+
+    layout.heading("History log", 12.0);
+    let events: Vec<Vec<String>> = project
+        .history(&manifest.number)
+        .unwrap_or_default()
+        .iter()
+        .filter(|event| {
+            mfg::parse_mfg_id(&event.revision).is_some_and(|id| Some(id) <= mfg::parse_mfg_id(&manifest.revision))
+        })
+        .map(|event| {
+            vec![
+                local_time(&event.time),
+                event.user.clone(),
+                event.action.label().to_owned(),
+                event.revision.clone(),
+                event_details(event),
+            ]
+        })
+        .collect();
+    layout.table(
+        &[
+            column("Time", 80.0, Font::Regular),
+            column("User", 70.0, Font::Regular),
+            column("Action", 75.0, Font::Regular),
+            column("Rev", 35.0, Font::Regular),
+            column("Details", 245.0, Font::Regular),
+        ],
+        &events,
+        7.5,
+    );
+
+    layout.heading("Verification", 12.0);
+    layout.paragraph(
+        &format!(
+            "The manifest {} in the manufacturing folder of {} {} lists every file with its SHA-256 checksum and the order items. It is based on the engineering release {} (its own release record lies in that revision folder). Use Verify in the EDM tool (or edm mfg-verify) to compare the files with it.",
+            mfg::MFG_MANIFEST_FILE,
+            manifest.number,
+            manifest.revision,
+            manifest.engineering
+        ),
+        8.5,
+        Font::Regular,
+    );
+    draw_footers(
+        &mut layout,
+        &format!(
+            "Manufacturing release form {} {} · {}",
+            manifest.number, manifest.revision, manifest.project
+        ),
+    );
     layout.document.to_bytes()
+}
+
+/// Checks a released manufacturing revision against its manifest: every listed file must exist
+/// unchanged, no file may be added, and the engineering revision it is based on is reported
+/// when it is no longer released. Then checks the signature.
+pub fn verify_mfg_release(project: &Project, number: &str, id: &str) -> Result<VerifyReport> {
+    let directory = mfg::mfg_revision_dir(project, number, id);
+    let manifest_path = directory.join(mfg::MFG_MANIFEST_FILE);
+    ensure!(
+        manifest_path.is_file(),
+        "{number} {id} has no manufacturing release manifest; it is not released"
+    );
+    let manifest: MfgReleaseManifest = super::project::read_toml(&manifest_path)?;
+    let revision = mfg::mfg_revision(project, number, id)?;
+    let mut problems = Vec::new();
+    let mut info = Vec::new();
+    if manifest.number != number || manifest.revision != id {
+        problems.push(format!(
+            "the manifest is for {} {}, not {number} {id}",
+            manifest.number, manifest.revision
+        ));
+    }
+    if revision.state == RevisionState::InWork {
+        problems.push(format!("{number} {id} is in work, not released"));
+    }
+    for file in &manifest.files {
+        match Project::hash_file(directory.join(&file.name)) {
+            Ok(hash) if hash == file.sha256 => {}
+            Ok(_) => problems.push(format!("{number} {id}: {} has changed (checksum differs)", file.name)),
+            Err(_) => problems.push(format!("{number} {id}: {} is missing", file.name)),
+        }
+    }
+    for file in &revision.files {
+        if !manifest.files.iter().any(|listed| listed.name == file.name) {
+            problems.push(format!("{number} {id}: {} is not in the release manifest", file.name));
+        }
+    }
+    if revision.order_items != manifest.order_items {
+        problems.push(format!("{number} {id}: the order items differ from the release manifest"));
+    }
+    match project.revision(number, &manifest.engineering) {
+        Ok(engineering) if engineering.state == RevisionState::Released => {}
+        Ok(engineering) => info.push(format!(
+            "warning: the engineering revision {} it is based on is {}",
+            manifest.engineering,
+            state_label(&engineering.state)
+        )),
+        Err(_) => problems.push(format!(
+            "the engineering revision {} it is based on is missing",
+            manifest.engineering
+        )),
+    }
+    info.extend(super::addenda::addenda_info(project, number, id));
+    Ok(VerifyReport {
+        number: number.to_owned(),
+        revision: id.to_owned(),
+        items: 1,
+        files: manifest.files.len(),
+        problems,
+        info,
+        signature: check_signature(&manifest_path, &directory.join(mfg::MFG_SIGNATURE_FILE)),
+    })
 }
 
 #[cfg(test)]

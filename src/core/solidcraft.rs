@@ -214,6 +214,38 @@ pub fn create_assembly_file(
 
 /// Returns the SolidCraft desktop application command line, as given by its `.desktop` entry.
 pub fn detect_app() -> Option<String> {
+    let directories = application_dirs();
+    for directory in &directories {
+        let entry = directory.join(DESKTOP_ENTRY);
+        if let Some(exec) = desktop_exec(&entry) {
+            return Some(exec);
+        }
+    }
+    find_desktop_exec(&directories, |name| name.contains("solidcraft"))
+}
+
+/// The `Exec=` line of the first `.desktop` entry whose lower-case file name matches.
+pub(crate) fn find_desktop_exec(directories: &[PathBuf], matches: impl Fn(&str) -> bool) -> Option<String> {
+    for directory in directories {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if matches(&name) && name.ends_with(".desktop") {
+                if let Some(exec) = desktop_exec(&entry.path()) {
+                    return Some(exec);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The XDG `applications` folders, user first (flatpak exports included).
+pub(crate) fn application_dirs() -> Vec<PathBuf> {
     let mut directories = Vec::new();
     match std::env::var_os("XDG_DATA_HOME") {
         Some(path) if !path.is_empty() => directories.push(PathBuf::from(path)),
@@ -228,26 +260,10 @@ pub fn detect_app() -> Option<String> {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
     directories.extend(data_dirs.split(':').map(PathBuf::from));
-    for directory in &directories {
-        let entry = directory.join("applications").join(DESKTOP_ENTRY);
-        if let Some(exec) = desktop_exec(&entry) {
-            return Some(exec);
-        }
-    }
-    for directory in &directories {
-        let Ok(entries) = fs::read_dir(directory.join("applications")) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name.contains("solidcraft") && name.ends_with(".desktop") {
-                if let Some(exec) = desktop_exec(&entry.path()) {
-                    return Some(exec);
-                }
-            }
-        }
-    }
-    None
+    directories
+        .into_iter()
+        .map(|directory| directory.join("applications"))
+        .collect()
 }
 
 fn desktop_exec(path: &Path) -> Option<String> {
@@ -343,7 +359,7 @@ pub fn open_with_default(path: impl AsRef<Path>) -> Result<()> {
     spawn_detached(Command::new("xdg-open").arg(path)).context("starting xdg-open")
 }
 
-fn spawn_detached(command: &mut Command) -> Result<()> {
+pub(crate) fn spawn_detached(command: &mut Command) -> Result<()> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

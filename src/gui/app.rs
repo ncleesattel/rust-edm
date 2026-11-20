@@ -8,9 +8,11 @@ use std::{
 use anyhow::{Context, Result};
 use eframe::egui;
 use rust_edm::core::{
-    BomEntry, ParentUpdate, Part, PartKind, Project, ProjectConfig, ReleaseItem, ReleaseOutcome,
-    Revision, RevisionState,
-    external,
+    BomEntry, MfgRevision, OrderItem, ParentUpdate, Part, PartKind, Project, ProjectConfig,
+    ReleaseItem, ReleaseOutcome, Revision, RevisionState,
+    addenda, external,
+    manufacturing as mfg, slicer,
+    model::SUGGESTED_CATEGORIES,
     history::local_time,
     release::{self, SignatureCheck, VerifyReport},
     solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
@@ -36,6 +38,7 @@ enum Tab {
     History,
     Bom,
     WhereUsed,
+    Manufacturing,
     Viewer,
 }
 
@@ -44,6 +47,7 @@ enum RibbonTab {
     Project,
     Part,
     Workspace,
+    Manufacturing,
     View,
 }
 
@@ -58,6 +62,26 @@ enum Action {
     NewAssembly,
     ImportStep,
     AddFiles,
+    /// Add files to the shown released revision, marked "added after release".
+    AddAddendum,
+    /// Set the category tag of the selected part (empty clears it).
+    SetCategory(String),
+    /// Start manufacturing data (or its next revision) on a released engineering revision.
+    MfgNew,
+    MfgAddFiles,
+    MfgRemoveFile(String),
+    /// Show the order items of the selected part (Manufacturing tab).
+    MfgOrderItems,
+    MfgSaveOrders(Vec<OrderItem>),
+    /// Check the manufacturing data out to its work folder and open the 3MF in PrusaSlicer.
+    MfgOpenSlicer,
+    MfgCheckIn,
+    MfgOpenWorkFolder,
+    MfgRelease,
+    MfgVerify,
+    MfgReleaseForm,
+    /// Add files to the shown released manufacturing revision.
+    MfgAddAddendum,
     Revise,
     /// Bring back an older revision as a new one; `Some` preselects that revision.
     RollBack(Option<String>),
@@ -99,6 +123,10 @@ struct PartRow {
     lock: Option<PathBuf>,
     /// Parts list of the shown revision.
     bom: Vec<BomEntry>,
+    /// The latest manufacturing revision, if any.
+    mfg: Option<MfgRevision>,
+    /// The work folder that has the manufacturing data checked out for PrusaSlicer.
+    mfg_lock: Option<PathBuf>,
 }
 
 /// One entry of the product structure shown in the part list.
@@ -153,6 +181,41 @@ struct Enabled {
     released: bool,
     /// The selected part comes from another project.
     external: bool,
+    /// Files can be added after the release of the shown revision (released or obsolete, own part).
+    addendum: bool,
+    /// Manufacturing data can be started or revised (own part, not checked out, none in work).
+    mfg_new: bool,
+    /// The latest manufacturing revision is in work and not checked out.
+    mfg_in_work: bool,
+    /// The manufacturing data can go to PrusaSlicer (own part).
+    mfg_slicer: bool,
+    /// The manufacturing data is checked out to a work folder.
+    mfg_checked_out: bool,
+    /// The shown manufacturing revision is released.
+    mfg_released: bool,
+}
+
+/// Starts manufacturing data, or its next revision, on a released engineering revision.
+struct MfgNewDialog {
+    number: String,
+    /// Released engineering revisions, oldest first.
+    releases: Vec<String>,
+    engineering: String,
+    comment: String,
+    /// A manufacturing revision exists already: this starts the next one.
+    revise: bool,
+    error: Option<String>,
+}
+
+/// Adds files to a released revision without revising it (see `core::addenda`).
+struct AddendumDialog {
+    number: String,
+    revision: String,
+    /// `revision` is a manufacturing revision.
+    mfg: bool,
+    files: Vec<PathBuf>,
+    note: String,
+    error: Option<String>,
 }
 
 /// A part of another project offered by the "Use from project" window.
@@ -243,6 +306,10 @@ struct SwitchReleaseDialog {
 struct SettingsDialog {
     user: String,
     gpg_key: String,
+    /// PrusaSlicer command line; found automatically when empty.
+    prusaslicer: String,
+    /// What automatic detection finds.
+    prusaslicer_found: Option<String>,
     /// `(fingerprint, user id)` of the secret keys gpg knows, or why they couldn't be listed.
     keys: Result<Vec<(String, String)>, String>,
     error: Option<String>,
@@ -364,6 +431,11 @@ pub struct EdmApp {
     new_part_name: String,
     new_part_stem: String,
     new_part_description: String,
+    new_part_category: String,
+    /// Only parts with this category are listed; empty for all.
+    category_filter: String,
+    /// The category being edited on the Info tab: `(part number, text)`.
+    category_edit: (String, String),
     new_part_assembly: bool,
     new_part_files: Vec<PathBuf>,
     new_project_open: bool,
@@ -384,6 +456,12 @@ pub struct EdmApp {
     removal: Option<RemovalDialog>,
     release: Option<ReleaseDialog>,
     roll_back: Option<RollBackDialog>,
+    addendum: Option<AddendumDialog>,
+    mfg_new: Option<MfgNewDialog>,
+    /// The manufacturing revision chosen on the Manufacturing tab: `(part number, id)`.
+    mfg_view: Option<(String, String)>,
+    /// Order items being edited: `(part number, manufacturing revision, items)`.
+    order_edit: Option<(String, String, Vec<OrderItem>)>,
     use_from: Option<UseFromDialog>,
     switch_release: Option<SwitchReleaseDialog>,
     /// Where-used report of a part, kept until the next reload.
@@ -422,6 +500,9 @@ impl EdmApp {
             new_part_name: String::new(),
             new_part_stem: String::new(),
             new_part_description: String::new(),
+            new_part_category: String::new(),
+            category_filter: String::new(),
+            category_edit: (String::new(), String::new()),
             new_part_assembly: false,
             new_part_files: Vec::new(),
             new_project_open: false,
@@ -442,6 +523,10 @@ impl EdmApp {
             removal: None,
             release: None,
             roll_back: None,
+            addendum: None,
+            mfg_new: None,
+            mfg_view: None,
+            order_edit: None,
             use_from: None,
             switch_release: None,
             where_used: None,
@@ -510,6 +595,8 @@ impl EdmApp {
                         .unwrap_or_default();
                     PartRow {
                         lock: project.lock_owner(&part.number).ok().flatten(),
+                        mfg: mfg::latest_mfg(project, &part.number).ok().flatten(),
+                        mfg_lock: mfg::mfg_lock_owner(project, &part.number),
                         latest,
                         shown,
                         bom,
@@ -666,6 +753,25 @@ impl EdmApp {
         };
     }
 
+    /// The project, part and id of the manufacturing revision shown on the Manufacturing tab
+    /// (the one chosen there, else the latest).
+    fn shown_mfg(&self) -> Option<(Project, String, String)> {
+        let project = self.project.clone()?;
+        let row = self.selected_row()?;
+        let id = self
+            .mfg_view
+            .as_ref()
+            .filter(|(number, _)| number == &row.part.number)
+            .map(|(_, id)| id.clone())
+            .or_else(|| row.mfg.as_ref().map(|revision| revision.id.clone()))?;
+        Some((project, row.part.number.clone(), id))
+    }
+
+    /// The suggested categories and every category used in the project, sorted.
+    fn categories(&self) -> Vec<String> {
+        suggested_categories(&self.parts)
+    }
+
     fn selected_row(&self) -> Option<&PartRow> {
         let number = self.selected.as_deref()?;
         self.parts.iter().find(|row| row.part.number == number)
@@ -689,6 +795,28 @@ impl EdmApp {
                 .as_ref()
                 .is_some_and(|revision| revision.state == RevisionState::Released);
             enabled.external = row.part.is_external();
+            enabled.addendum = !enabled.external
+                && row
+                    .shown
+                    .as_ref()
+                    .is_some_and(|revision| revision.state != RevisionState::InWork);
+            if !enabled.external {
+                let in_work = row.mfg.as_ref().is_some_and(|revision| revision.state == RevisionState::InWork);
+                enabled.mfg_checked_out = row.mfg_lock.is_some();
+                enabled.mfg_new = row.mfg_lock.is_none() && !in_work && row.latest.is_some();
+                enabled.mfg_in_work = row.mfg_lock.is_none() && in_work;
+                enabled.mfg_slicer = row.latest.is_some();
+                let viewed = self
+                    .mfg_view
+                    .as_ref()
+                    .filter(|(number, _)| number == &row.part.number)
+                    .map(|(_, id)| id.as_str());
+                enabled.mfg_released = match (viewed, &row.mfg) {
+                    (Some(id), Some(latest)) if id != latest.id => true,
+                    (_, Some(latest)) => latest.state != RevisionState::InWork,
+                    _ => false,
+                };
+            }
             if let Some(latest) = row.latest.as_ref().filter(|_| !enabled.external) {
                 enabled.in_work = latest.state == RevisionState::InWork && row.lock.is_none();
                 enabled.revisable = latest.state != RevisionState::InWork && row.lock.is_none();
@@ -858,6 +986,243 @@ impl EdmApp {
                     };
                     self.reload();
                 }
+            }
+            Action::AddAddendum => {
+                let Some(row) = self.selected_row() else {
+                    return;
+                };
+                let Some(revision) = row.shown.as_ref() else {
+                    return;
+                };
+                self.addendum = Some(AddendumDialog {
+                    number: row.part.number.clone(),
+                    revision: revision.id.clone(),
+                    mfg: false,
+                    files: Vec::new(),
+                    note: String::new(),
+                    error: None,
+                });
+            }
+            Action::MfgNew => {
+                let (Some(project), Some(row)) = (&self.project, self.selected_row()) else {
+                    return;
+                };
+                let releases: Vec<String> = project
+                    .revisions(&row.part.number)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|revision| revision.state == RevisionState::Released)
+                    .map(|revision| revision.id)
+                    .collect();
+                let Some(newest) = releases.last().cloned() else {
+                    self.message = format!(
+                        "{} has no released engineering revision; manufacturing starts from a release",
+                        row.part.number
+                    );
+                    return;
+                };
+                let engineering = row
+                    .mfg
+                    .as_ref()
+                    .map(|revision| revision.engineering.clone())
+                    .filter(|id| id == &newest)
+                    .unwrap_or(newest);
+                self.mfg_new = Some(MfgNewDialog {
+                    number: row.part.number.clone(),
+                    revise: row.mfg.is_some(),
+                    releases,
+                    engineering,
+                    comment: String::new(),
+                    error: None,
+                });
+            }
+            Action::MfgAddFiles => {
+                let (Some(project), Some(number)) = (&self.project, number) else {
+                    return;
+                };
+                if let Some(files) = rfd::FileDialog::new()
+                    .set_title("Add manufacturing files (STL, GCODE, 3MF, STEP, …)")
+                    .pick_files()
+                {
+                    self.message = match mfg::add_mfg_files(project, &number, &files) {
+                        Ok(revision) => format!("Added {} file(s) to {number} {}", files.len(), revision.id),
+                        Err(error) => format!("Could not add the files: {error:#}"),
+                    };
+                    self.reload();
+                }
+            }
+            Action::MfgRemoveFile(name) => {
+                let (Some(project), Some(number)) = (&self.project, number) else {
+                    return;
+                };
+                self.message = match mfg::remove_mfg_file(project, &number, &name) {
+                    Ok(revision) => format!("Removed {name} from {number} {}", revision.id),
+                    Err(error) => format!("Could not remove {name}: {error:#}"),
+                };
+                self.reload();
+            }
+            Action::MfgOrderItems => self.tab = Tab::Manufacturing,
+            Action::MfgSaveOrders(items) => {
+                let (Some(project), Some(number)) = (&self.project, number) else {
+                    return;
+                };
+                self.message = match mfg::set_order_items(project, &number, items) {
+                    Ok(revision) => {
+                        self.order_edit = None;
+                        format!("Saved {} order item(s) of {number} {}", revision.order_items.len(), revision.id)
+                    }
+                    Err(error) => format!("Could not save the order items: {error:#}"),
+                };
+                self.reload();
+            }
+            Action::MfgOpenSlicer => {
+                let (Some(project), Some(row)) = (&self.project, self.selected_row()) else {
+                    return;
+                };
+                let number = row.part.number.clone();
+                let locked = row.mfg_lock.clone();
+                let opened = (|| -> Result<PathBuf> {
+                    let model = match &locked {
+                        Some(folder) => folder.join(slicer::read_mfg_workspace(folder)?.model),
+                        None => slicer::mfg_checkout(project, &number, &slicer::default_mfg_dir(project, &number)?)?,
+                    };
+                    slicer::open_in_prusaslicer(project, &model)?;
+                    Ok(model)
+                })();
+                self.message = match opened {
+                    Ok(model) => format!(
+                        "Opened {} in PrusaSlicer. Save the project and export the G-code into {}, then Check in",
+                        model.display(),
+                        model.parent().map(|folder| folder.display().to_string()).unwrap_or_default()
+                    ),
+                    Err(error) => format!("Could not open in PrusaSlicer: {error:#}"),
+                };
+                self.reload();
+                self.tab = Tab::Manufacturing;
+            }
+            Action::MfgCheckIn => {
+                let (Some(project), Some(row)) = (&self.project, self.selected_row()) else {
+                    return;
+                };
+                let Some(folder) = row.mfg_lock.clone() else {
+                    return;
+                };
+                self.message = match slicer::mfg_checkin(project, &folder) {
+                    Ok(checkin) => {
+                        let stored = match &checkin.revision {
+                            Some(revision) => format!(
+                                "Stored {} {}: {}",
+                                checkin.number,
+                                revision.id,
+                                checkin.stored.join(", ")
+                            ),
+                            None => format!("Nothing changed in {}; nothing stored", folder.display()),
+                        };
+                        if checkin.hints.is_empty() {
+                            stored
+                        } else {
+                            format!("{stored}. Hint: {}", checkin.hints.join("; "))
+                        }
+                    }
+                    Err(error) => format!("Check-in failed: {error:#}"),
+                };
+                self.reload();
+            }
+            Action::MfgOpenWorkFolder => {
+                let (Some(project), Some(row)) = (&self.project, self.selected_row()) else {
+                    return;
+                };
+                let folder = row
+                    .mfg_lock
+                    .clone()
+                    .or_else(|| slicer::default_mfg_dir(project, &row.part.number).ok());
+                if let Some(folder) = folder {
+                    if !folder.is_dir() {
+                        self.message = format!("{} does not exist yet; use Open in PrusaSlicer first", folder.display());
+                    } else if let Err(error) = open_with_default(&folder) {
+                        self.message = format!("Could not open folder: {error:#}");
+                    }
+                }
+            }
+            Action::MfgRelease => {
+                let (Some(project), Some(row)) = (&self.project, self.selected_row()) else {
+                    return;
+                };
+                let Some(revision) = row.mfg.clone() else {
+                    return;
+                };
+                let number = row.part.number.clone();
+                self.message = match mfg::release_mfg(project, &number, &revision.id) {
+                    Ok(outcome) => {
+                        let mut text = format!(
+                            "Released {number} {} (based on {})",
+                            outcome.revision.id, outcome.revision.engineering
+                        );
+                        match &outcome.record {
+                            Ok(record) => text.push_str(&format!("; {}", record.signing.describe())),
+                            Err(error) => text.push_str(&format!("; no release form: {error}")),
+                        }
+                        for warning in &outcome.warnings {
+                            text.push_str(&format!(". Warning: {warning}"));
+                        }
+                        text
+                    }
+                    Err(error) => format!("Could not release: {error:#}"),
+                };
+                self.mfg_view = None;
+                self.reload();
+            }
+            Action::MfgVerify => {
+                let Some((project, number, id)) = self.shown_mfg() else {
+                    return;
+                };
+                match release::verify_mfg_release(&project, &number, &id) {
+                    Ok(report) => {
+                        self.message = report.summary();
+                        self.verify_report = Some(report);
+                    }
+                    Err(error) => self.message = format!("Could not verify: {error:#}"),
+                }
+            }
+            Action::MfgReleaseForm => {
+                let Some((project, number, id)) = self.shown_mfg() else {
+                    return;
+                };
+                let form = mfg::mfg_revision_dir(&project, &number, &id).join(mfg::MFG_FORM_FILE);
+                if !form.is_file() {
+                    if let Err(error) = release::write_mfg_release_record(&project, &number, &id) {
+                        self.message = format!("Could not write the release form: {error:#}");
+                        return;
+                    }
+                }
+                self.message = match open_with_default(&form) {
+                    Ok(()) => format!("Opened {}", form.display()),
+                    Err(error) => format!("Could not open {}: {error:#}", form.display()),
+                };
+            }
+            Action::MfgAddAddendum => {
+                let Some((_, number, id)) = self.shown_mfg() else {
+                    return;
+                };
+                self.addendum = Some(AddendumDialog {
+                    number,
+                    revision: id,
+                    mfg: true,
+                    files: Vec::new(),
+                    note: String::new(),
+                    error: None,
+                });
+            }
+            Action::SetCategory(category) => {
+                let (Some(project), Some(number)) = (&self.project, number) else {
+                    return;
+                };
+                self.message = match project.set_category(&number, &category) {
+                    Ok(part) if part.category.is_empty() => format!("{number} has no category now"),
+                    Ok(part) => format!("{number} is now in category {}", part.category),
+                    Err(error) => format!("Could not set the category: {error:#}"),
+                };
+                self.reload();
             }
             Action::UpdateParts => {
                 let (Some(project), Some(number)) = (&self.project, number) else {
@@ -1055,6 +1420,8 @@ impl EdmApp {
                 self.settings = Some(SettingsDialog {
                     user: project.config.user.clone(),
                     gpg_key: project.config.gpg_key.clone(),
+                    prusaslicer: project.config.prusaslicer.clone(),
+                    prusaslicer_found: slicer::detect_prusaslicer(),
                     keys: release::secret_keys().map_err(|error| format!("{error:#}")),
                     error: None,
                 });
@@ -1202,6 +1569,7 @@ impl EdmApp {
                 (RibbonTab::Project, "Project"),
                 (RibbonTab::Part, "Part"),
                 (RibbonTab::Workspace, "Workspace"),
+                (RibbonTab::Manufacturing, "Manufacturing"),
                 (RibbonTab::View, "View"),
             ] {
                 let text = egui::RichText::new(title).size(14.0);
@@ -1274,6 +1642,10 @@ impl EdmApp {
                     push(
                         ribbon::large_button(ui, Icon::AddFiles, "Add files", on.in_work, "Add a drawing, report or new model to the in-work revision"),
                         Action::AddFiles,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Addendum, "Add after release", on.addendum, "Add a report or other file to the shown released revision without revising it; it is marked as added after release"),
+                        Action::AddAddendum,
                     );
                     push(
                         ribbon::large_button(ui, Icon::Revise, "Revise", on.revisable, "Start the next revision (e.g. B.1) of a released part"),
@@ -1382,6 +1754,60 @@ impl EdmApp {
                     }
                 });
             }
+            RibbonTab::Manufacturing => {
+                ribbon::group(ui, "Manufacturing data", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::Manufacturing, "New mfg revision", on.mfg_new, "Start manufacturing data (M1.1), or its next revision, on a released engineering revision"),
+                        Action::MfgNew,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::AddFiles, "Add files", on.mfg_in_work, "Add STL, GCODE, 3MF, STEP or other files to the in-work manufacturing revision"),
+                        Action::MfgAddFiles,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::ExportCsv, "Order items", on.part, "Standard parts and supplier order numbers (Reichelt, Febrotec, …) of the manufacturing revision"),
+                        Action::MfgOrderItems,
+                    );
+                });
+                ribbon::group(ui, "PrusaSlicer", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::Slicer, "Open in PrusaSlicer", on.mfg_slicer, "Check the manufacturing 3MF (or the engineering model.3mf) out to the work folder and open it in PrusaSlicer; save the project and export the G-code there"),
+                        Action::MfgOpenSlicer,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::CheckIn, "Check in", on.mfg_checked_out, "Store the new or changed 3MF/GCODE/STL files of the work folder as the next manufacturing iteration"),
+                        Action::MfgCheckIn,
+                    );
+                    ui.vertical(|ui| {
+                        push(
+                            ribbon::small_button(ui, Icon::OpenFolder, "Work folder", on.mfg_slicer, "Show the PrusaSlicer work folder in the file manager"),
+                            Action::MfgOpenWorkFolder,
+                        );
+                    });
+                });
+                ribbon::group(ui, "Release", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::Release, "Release", on.mfg_in_work, "Release the in-work manufacturing revision; its engineering revision must still be released"),
+                        Action::MfgRelease,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Revise, "Revise", on.mfg_new && on.mfg_released, "Start the next manufacturing revision (e.g. M2.1), optionally on a newer engineering release"),
+                        Action::MfgNew,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Verify, "Verify", on.mfg_released, "Check the files of the shown released manufacturing revision against its manifest and signature"),
+                        Action::MfgVerify,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::ReleaseForm, "Mfg release form", on.mfg_released, "Open the manufacturing release form (PDF) of the shown released manufacturing revision"),
+                        Action::MfgReleaseForm,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Addendum, "Add after release", on.mfg_released, "Add a file to the shown released manufacturing revision, marked as added after release"),
+                        Action::MfgAddAddendum,
+                    );
+                });
+            }
             RibbonTab::View => {
                 ribbon::group(ui, "Preview", |ui| {
                     push(
@@ -1439,8 +1865,29 @@ impl EdmApp {
                 &self.releases,
             );
         });
+        let categories = self.categories();
+        ui.horizontal(|ui| {
+            ui.label("Category");
+            let label = if self.category_filter.is_empty() {
+                "All parts".to_owned()
+            } else {
+                self.category_filter.clone()
+            };
+            egui::ComboBox::from_id_salt("category-filter")
+                .width(ui.available_width() - 8.0)
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.category_filter, String::new(), "All parts");
+                    for category in &categories {
+                        ui.selectable_value(&mut self.category_filter, category.clone(), category);
+                    }
+                })
+                .response
+                .on_hover_text("Show only the parts with this category, e.g. tools or rigs");
+        });
         ui.separator();
         let mut clicked = None;
+        let filter = self.category_filter.clone();
         // A release shows only its own tree; parts made later or left out are not part of it.
         let release_only = self.configuration.starts_with("release:");
         let tree_rows: Vec<PartRow> = if release_only {
@@ -1458,7 +1905,12 @@ impl EdmApp {
             workspace_parts: &self.workspace_parts,
         };
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            if self.flat_list {
+            if !filter.is_empty() {
+                // A category is a flat selection (tools are rarely in the product structure).
+                for row in self.parts.iter().filter(|row| row.part.has_category(&filter)) {
+                    ui.horizontal(|ui| part_row(ui, row, None, &view, &mut clicked, actions));
+                }
+            } else if self.flat_list {
                 for row in &self.parts {
                     ui.horizontal(|ui| part_row(ui, row, None, &view, &mut clicked, actions));
                 }
@@ -1512,6 +1964,7 @@ impl EdmApp {
                 ("History", Tab::History),
                 ("BOM", Tab::Bom),
                 ("Where used", Tab::WhereUsed),
+                ("Manufacturing", Tab::Manufacturing),
                 ("Viewer", Tab::Viewer),
             ] {
                 if ui.selectable_label(self.tab == tab, title).clicked() {
@@ -1540,6 +1993,10 @@ impl EdmApp {
             return;
         };
         let revision_dir = project.revision_dir(&part.number, &revision.id);
+        if self.category_edit.0 != part.number {
+            self.category_edit = (part.number.clone(), part.category.clone());
+        }
+        let categories = self.categories();
         match self.tab {
             Tab::Info => {
                 egui::Grid::new("info").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
@@ -1572,6 +2029,19 @@ impl EdmApp {
                         ui.label(value);
                         ui.end_row();
                     }
+                    ui.label(egui::RichText::new("Category").strong());
+                    ui.horizontal(|ui| {
+                        category_field(ui, "info-category", &mut self.category_edit.1, &categories);
+                        let changed = self.category_edit.1.trim() != part.category;
+                        if ui
+                            .add_enabled(changed, egui::Button::new("Set"))
+                            .on_hover_text("Save the category, e.g. tool or rig; empty clears it")
+                            .clicked()
+                        {
+                            actions.push(Action::SetCategory(self.category_edit.1.trim().to_owned()));
+                        }
+                    });
+                    ui.end_row();
                     if let Some(origin) = &part.origin {
                         ui.label(egui::RichText::new("From project").strong());
                         ui.horizontal(|ui| {
@@ -1616,6 +2086,42 @@ impl EdmApp {
                             ui.end_row();
                         }
                     });
+                    let addenda = addenda::addenda(&project, &part.number, &revision.id).unwrap_or_default();
+                    if !addenda.is_empty() || revision.state != RevisionState::InWork {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add(Icon::Addendum.image(16.0));
+                            ui.label(egui::RichText::new("Added after release").strong());
+                            if !part.is_external()
+                                && revision.state != RevisionState::InWork
+                                && ui.small_button("Add…").on_hover_text("Add files to this released revision without revising it").clicked()
+                            {
+                                actions.push(Action::AddAddendum);
+                            }
+                        });
+                        if addenda.is_empty() {
+                            ui.label(egui::RichText::new("None").weak());
+                        }
+                        let marker = egui::Color32::from_rgb(230, 81, 0);
+                        let addenda_dir = addenda::addenda_dir(&project, &part.number, &revision.id);
+                        egui::Grid::new("addenda").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                            for item in &addenda {
+                                ui.label(&item.name);
+                                ui.label(egui::RichText::new("ADDED AFTER RELEASE").small().strong().color(marker));
+                                ui.label(format!("{} · {}", local_time(&item.added), item.user))
+                                    .on_hover_text(format!("SHA-256 {}", item.sha256));
+                                if ui.button("Open").clicked() {
+                                    actions.push(Action::OpenFile(addenda_dir.join(&item.name)));
+                                }
+                                ui.end_row();
+                                if !item.note.is_empty() {
+                                    ui.label("");
+                                    ui.label(egui::RichText::new(&item.note).italics());
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    }
                 });
             }
             Tab::History => {
@@ -1812,6 +2318,7 @@ impl EdmApp {
                     self.image = None;
                 }
             }
+            Tab::Manufacturing => self.manufacturing_tab(ui, &project, &part, actions),
             Tab::Viewer => {
                 let mesh = revision_dir.join("model.3mf");
                 let has_mesh = mesh.is_file();
@@ -1853,6 +2360,8 @@ impl EdmApp {
         self.status_window(context);
         self.settings_dialog(context);
         self.verify_window(context);
+        self.addendum_dialog(context);
+        self.mfg_new_dialog(context);
     }
 
     /// Opens the release form of the shown released revision, writing it first when missing
@@ -1932,6 +2441,25 @@ impl EdmApp {
                         }
                     });
                     ui.end_row();
+                    ui.label("PrusaSlicer");
+                    ui.vertical(|ui| {
+                        let hint = dialog.prusaslicer_found.clone().unwrap_or_else(|| "prusa-slicer".to_owned());
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut dialog.prusaslicer).hint_text(hint).desired_width(260.0))
+                                .on_hover_text("Program (command line) that opens 3MF files for the manufacturing work folder; found automatically when empty");
+                            if ui.button("Choose…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().set_title("PrusaSlicer program").pick_file() {
+                                    dialog.prusaslicer = path.display().to_string();
+                                }
+                            }
+                        });
+                        let found = match &dialog.prusaslicer_found {
+                            Some(found) => format!("Found: {found}"),
+                            None => "Not found automatically (desktop entry or prusa-slicer on the PATH)".to_owned(),
+                        };
+                        ui.label(egui::RichText::new(found).small().weak());
+                    });
+                    ui.end_row();
                 });
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("With a key, every release signs its release manifest; gpg asks for your passphrase in its usual window. Without a key the release form is unsigned.").small());
@@ -1961,6 +2489,7 @@ impl EdmApp {
         let mut config = project.config.clone();
         config.user = dialog.user.trim().to_owned();
         config.gpg_key = dialog.gpg_key.trim().to_owned();
+        config.prusaslicer = dialog.prusaslicer.trim().to_owned();
         match project.save_config(config) {
             Ok(()) => self.message = format!("Saved the project settings; recording changes as {}", project.user()),
             Err(error) => {
@@ -1995,6 +2524,13 @@ impl EdmApp {
                         }
                     });
                 }
+                if !report.info.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Added after release (not part of the signed release):").strong());
+                    for info in &report.info {
+                        ui.label(info);
+                    }
+                }
                 ui.add_space(4.0);
                 match &report.signature {
                     SignatureCheck::NotSigned => {
@@ -2015,6 +2551,381 @@ impl EdmApp {
             });
         if !open || close {
             self.verify_report = None;
+        }
+    }
+
+    fn addendum_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.addendum.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new(format!("Add after release: {} {}", dialog.number, dialog.revision))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(480.0)
+            .show(context, |ui| {
+                ui.label("The files are kept beside the released revision and marked as added after release. The release itself and its signed manifest stay unchanged.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Choose files…").clicked() {
+                        if let Some(files) = rfd::FileDialog::new().pick_files() {
+                            dialog.files = files;
+                        }
+                    }
+                    ui.label(format!("{} file(s)", dialog.files.len()));
+                });
+                for file in &dialog.files {
+                    ui.label(egui::RichText::new(file.display().to_string()).small());
+                }
+                ui.add_space(4.0);
+                ui.label("Note");
+                ui.add(egui::TextEdit::multiline(&mut dialog.note).desired_rows(2).desired_width(f32::INFINITY));
+                if let Some(error) = &dialog.error {
+                    ui.label(egui::RichText::new(error).color(egui::Color32::from_rgb(198, 40, 40)));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!dialog.files.is_empty(), egui::Button::image_and_text(Icon::Addendum.image(18.0), "Add"))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !confirm {
+            self.addendum = Some(dialog);
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        let added = if dialog.mfg {
+            mfg::add_mfg_addenda(project, &dialog.number, &dialog.revision, &dialog.files, &dialog.note)
+        } else {
+            addenda::add_addenda(project, &dialog.number, &dialog.revision, &dialog.files, &dialog.note)
+        };
+        match added {
+            Ok(added) => {
+                self.message = format!(
+                    "Added {} to {} {} (added after release)",
+                    added.iter().map(|item| item.name.as_str()).collect::<Vec<_>>().join(", "),
+                    dialog.number,
+                    dialog.revision
+                );
+                self.reload();
+            }
+            Err(error) => {
+                dialog.error = Some(format!("{error:#}"));
+                self.addendum = Some(dialog);
+            }
+        }
+    }
+
+    /// The Manufacturing tab: manufacturing revisions with their engineering base, files,
+    /// addenda, order items and warnings.
+    fn manufacturing_tab(&mut self, ui: &mut egui::Ui, project: &Project, part: &Part, actions: &mut Vec<Action>) {
+        let warning = egui::Color32::from_rgb(230, 81, 0);
+        if part.is_external() {
+            ui.label("This part comes from another project; its manufacturing data is kept there.");
+            return;
+        }
+        let revisions = mfg::mfg_revisions(project, &part.number).unwrap_or_default();
+        let Some(latest) = revisions.last().cloned() else {
+            ui.label("No manufacturing data yet. Once engineering has released a revision, manufacturing can add print files (STL, 3MF, G-code), STEP files for CNC shops and order items here.");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::image_and_text(Icon::Manufacturing.image(18.0), "Start manufacturing data…")).clicked() {
+                    actions.push(Action::MfgNew);
+                }
+                if ui.add(egui::Button::image_and_text(Icon::Slicer.image(18.0), "Open in PrusaSlicer")).clicked() {
+                    actions.push(Action::MfgOpenSlicer);
+                }
+            });
+            return;
+        };
+        let shown_id = self
+            .mfg_view
+            .as_ref()
+            .filter(|(number, id)| number == &part.number && revisions.iter().any(|revision| &revision.id == id))
+            .map(|(_, id)| id.clone())
+            .unwrap_or_else(|| latest.id.clone());
+        let shown = revisions
+            .iter()
+            .find(|revision| revision.id == shown_id)
+            .cloned()
+            .unwrap_or_else(|| latest.clone());
+        let lock = mfg::mfg_lock_owner(project, &part.number);
+        let editable = shown.id == latest.id && shown.state == RevisionState::InWork && lock.is_none();
+
+        let mut chosen = shown.id.clone();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Mfg revision").strong());
+            egui::ComboBox::from_id_salt("mfg-revision")
+                .selected_text(&chosen)
+                .show_ui(ui, |ui| {
+                    for revision in revisions.iter().rev() {
+                        ui.selectable_value(
+                            &mut chosen,
+                            revision.id.clone(),
+                            format!("{} ({:?}, based on {})", revision.id, revision.state, revision.engineering),
+                        );
+                    }
+                });
+            ui.label(format!("{:?}", shown.state));
+            if shown.state == RevisionState::Released {
+                ui.add(Icon::Released.image(14.0));
+            }
+        });
+        if chosen != shown.id {
+            self.mfg_view = Some((part.number.clone(), chosen));
+        }
+        egui::Grid::new("mfg-info").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+            let engineering_state = project
+                .revision(&part.number, &shown.engineering)
+                .map(|revision| format!("{:?}", revision.state))
+                .unwrap_or_else(|_| "missing".to_owned());
+            ui.label(egui::RichText::new("Based on").strong());
+            ui.label(format!("engineering {} ({engineering_state})", shown.engineering));
+            ui.end_row();
+            ui.label(egui::RichText::new("Created").strong());
+            ui.label(local_time(&shown.created));
+            ui.end_row();
+            ui.label(egui::RichText::new("Comment").strong());
+            ui.label(&shown.comment);
+            ui.end_row();
+            if let Some(folder) = &lock {
+                ui.label(egui::RichText::new("Checked out").strong());
+                ui.label(format!("to {} (PrusaSlicer work folder)", folder.display()));
+                ui.end_row();
+            }
+        });
+        // Warnings.
+        if project
+            .revision(&part.number, &shown.engineering)
+            .is_ok_and(|revision| revision.state != RevisionState::Released)
+        {
+            ui.label(egui::RichText::new(format!(
+                "⚠ Engineering {} is no longer released; it cannot be released for manufacturing. Revise onto a newer engineering release.",
+                shown.engineering
+            )).color(warning));
+        }
+        if part.kind == PartKind::Assembly {
+            if let Ok(missing) = mfg::children_without_mfg_release(project, &part.number, &shown.engineering) {
+                if !missing.is_empty() {
+                    ui.label(egui::RichText::new(format!(
+                        "⚠ No released manufacturing data yet (bought parts may not need any): {}",
+                        missing.join(", ")
+                    )).color(warning));
+                }
+            }
+        }
+        ui.separator();
+
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.label(egui::RichText::new("Files").strong());
+            if shown.files.is_empty() {
+                ui.label(egui::RichText::new("None yet — add files or use Open in PrusaSlicer").weak());
+            }
+            let directory = mfg::mfg_revision_dir(project, &part.number, &shown.id);
+            egui::Grid::new("mfg-files").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                for file in &shown.files {
+                    ui.label(&file.name);
+                    ui.label(egui::RichText::new(format!("SHA-256 {}", &file.sha256[..file.sha256.len().min(12)])).monospace().weak());
+                    if ui.button("Open").clicked() {
+                        actions.push(Action::OpenFile(directory.join(&file.name)));
+                    }
+                    if editable && ui.small_button("Remove").clicked() {
+                        actions.push(Action::MfgRemoveFile(file.name.clone()));
+                    }
+                    ui.end_row();
+                }
+            });
+
+            if shown.state != RevisionState::InWork {
+                let addenda = addenda::addenda(project, &part.number, &shown.id).unwrap_or_default();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add(Icon::Addendum.image(16.0));
+                    ui.label(egui::RichText::new("Added after release").strong());
+                    if ui.small_button("Add…").clicked() {
+                        actions.push(Action::MfgAddAddendum);
+                    }
+                });
+                let folder = addenda::addenda_dir(project, &part.number, &shown.id);
+                egui::Grid::new("mfg-addenda").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                    for item in &addenda {
+                        ui.label(&item.name);
+                        ui.label(egui::RichText::new("ADDED AFTER RELEASE").small().strong().color(warning));
+                        ui.label(format!("{} · {}{}", local_time(&item.added), item.user, if item.note.is_empty() { String::new() } else { format!(" · {}", item.note) }));
+                        if ui.button("Open").clicked() {
+                            actions.push(Action::OpenFile(folder.join(&item.name)));
+                        }
+                        ui.end_row();
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Order items").strong());
+            let fresh = !self
+                .order_edit
+                .as_ref()
+                .is_some_and(|(number, id, _)| number == &part.number && id == &shown.id);
+            if fresh {
+                self.order_edit = Some((part.number.clone(), shown.id.clone(), shown.order_items.clone()));
+            }
+            let Some((_, _, items)) = self.order_edit.as_mut() else {
+                return;
+            };
+            let mut remove = None;
+            egui::Grid::new("mfg-orders").num_columns(7).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+                for heading in ["Qty", "Standard", "Supplier", "Order number", "URL", "Note", ""] {
+                    ui.label(egui::RichText::new(heading).strong());
+                }
+                ui.end_row();
+                for (index, item) in items.iter_mut().enumerate() {
+                    if editable {
+                        ui.add(egui::DragValue::new(&mut item.qty).range(0..=100_000));
+                        ui.add(egui::TextEdit::singleline(&mut item.standard).desired_width(110.0).hint_text("DIN 912 M3x8"));
+                        ui.add(egui::TextEdit::singleline(&mut item.supplier).desired_width(90.0).hint_text("Reichelt"));
+                        ui.add(egui::TextEdit::singleline(&mut item.order_number).desired_width(100.0));
+                        ui.add(egui::TextEdit::singleline(&mut item.url).desired_width(120.0));
+                        ui.add(egui::TextEdit::singleline(&mut item.note).desired_width(120.0));
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(index);
+                        }
+                    } else {
+                        ui.label(item.qty.to_string());
+                        ui.label(&item.standard);
+                        ui.label(&item.supplier);
+                        ui.label(&item.order_number);
+                        if item.url.is_empty() {
+                            ui.label("");
+                        } else {
+                            ui.hyperlink_to("link", &item.url);
+                        }
+                        ui.label(&item.note);
+                        ui.label("");
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(index) = remove {
+                items.remove(index);
+            }
+            if items.is_empty() && !editable {
+                ui.label(egui::RichText::new("None").weak());
+            }
+            if editable {
+                let changed = *items != shown.order_items;
+                ui.horizontal(|ui| {
+                    if ui.button("+ Add item").clicked() {
+                        items.push(OrderItem {
+                            qty: 1,
+                            ..OrderItem::default()
+                        });
+                    }
+                    if ui.add_enabled(changed, egui::Button::new("Save order items")).clicked() {
+                        actions.push(Action::MfgSaveOrders(items.clone()));
+                    }
+                    if ui.add_enabled(changed, egui::Button::new("Undo changes")).clicked() {
+                        *items = shown.order_items.clone();
+                    }
+                });
+            } else if shown.state == RevisionState::InWork {
+                ui.label(egui::RichText::new("Check the work folder in to edit the order items").small().weak());
+            } else {
+                ui.label(egui::RichText::new("Released order items are fixed; revise to change them").small().weak());
+            }
+        });
+    }
+
+    fn mfg_new_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.mfg_new.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let title = if dialog.revise {
+            format!("Next manufacturing revision of {}", dialog.number)
+        } else {
+            format!("Start manufacturing data of {}", dialog.number)
+        };
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(440.0)
+            .show(context, |ui| {
+                ui.label(if dialog.revise {
+                    "The files and order items of the latest manufacturing revision are copied into the new one."
+                } else {
+                    "Manufacturing data is always based on a released engineering revision."
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Engineering release");
+                    egui::ComboBox::from_id_salt("mfg-engineering")
+                        .selected_text(&dialog.engineering)
+                        .show_ui(ui, |ui| {
+                            for release in dialog.releases.iter().rev() {
+                                ui.selectable_value(&mut dialog.engineering, release.clone(), release);
+                            }
+                        });
+                });
+                ui.label("Comment");
+                ui.text_edit_singleline(&mut dialog.comment);
+                if let Some(error) = &dialog.error {
+                    ui.label(egui::RichText::new(error).color(egui::Color32::from_rgb(198, 40, 40)));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::image_and_text(Icon::Manufacturing.image(18.0), if dialog.revise { "Revise" } else { "Start" })).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !confirm {
+            self.mfg_new = Some(dialog);
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        let result = if dialog.revise {
+            mfg::revise_mfg(project, &dialog.number, Some(&dialog.engineering), &dialog.comment)
+        } else {
+            mfg::create_mfg(project, &dialog.number, &dialog.engineering, &dialog.comment)
+        };
+        match result {
+            Ok(revision) => {
+                self.message = format!(
+                    "Started {} {} based on {}",
+                    dialog.number, revision.id, revision.engineering
+                );
+                self.mfg_view = None;
+                self.tab = Tab::Manufacturing;
+                self.reload();
+            }
+            Err(error) => {
+                dialog.error = Some(format!("{error:#}"));
+                self.mfg_new = Some(dialog);
+            }
         }
     }
 
@@ -2672,6 +3583,9 @@ impl EdmApp {
                 ui.text_edit_singleline(&mut self.new_part_stem);
                 ui.label("Description");
                 ui.text_edit_singleline(&mut self.new_part_description);
+                ui.label("Category (optional, e.g. tool or rig)");
+                let categories = suggested_categories(&self.parts);
+                category_field(ui, "new-part-category", &mut self.new_part_category, &categories);
                 ui.checkbox(&mut self.new_part_assembly, "Assembly");
                 if ui.button("Select CAD model and optional documents…").clicked() {
                     if let Some(files) = rfd::FileDialog::new().pick_files() {
@@ -2698,6 +3612,13 @@ impl EdmApp {
                 &self.new_part_description,
                 &self.new_part_files,
             )
+            .and_then(|part| {
+                if self.new_part_category.trim().is_empty() {
+                    Ok(part)
+                } else {
+                    project.set_category(&part.number, &self.new_part_category)
+                }
+            })
         });
         match result {
             Ok(part) => {
@@ -2706,6 +3627,7 @@ impl EdmApp {
                 self.new_part_name.clear();
                 self.new_part_stem.clear();
                 self.new_part_description.clear();
+                self.new_part_category.clear();
                 self.new_part_files.clear();
                 self.selected = Some(part.number);
                 self.reload();
@@ -3555,6 +4477,42 @@ fn tree_node(
     }
 }
 
+/// The suggested categories (`tool`, `rig`) and those the parts use, sorted, without duplicates.
+fn suggested_categories(rows: &[PartRow]) -> Vec<String> {
+    let mut categories: BTreeMap<String, String> = SUGGESTED_CATEGORIES
+        .iter()
+        .map(|category| (category.to_lowercase(), (*category).to_owned()))
+        .collect();
+    for row in rows {
+        if !row.part.category.is_empty() {
+            categories
+                .entry(row.part.category.to_lowercase())
+                .or_insert_with(|| row.part.category.clone());
+        }
+    }
+    categories.into_values().collect()
+}
+
+/// A category text field with a menu of the known categories.
+fn category_field(ui: &mut egui::Ui, id: &str, value: &mut String, categories: &[String]) {
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(value).desired_width(140.0).hint_text("none"));
+        egui::ComboBox::from_id_salt(id)
+            .width(24.0)
+            .selected_text("")
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(value.is_empty(), "(none)").clicked() {
+                    value.clear();
+                }
+                for category in categories {
+                    if ui.selectable_label(value == category, category).clicked() {
+                        *value = category.clone();
+                    }
+                }
+            });
+    });
+}
+
 /// Icon, number, name, revision, quantity and lock of one part, with its right-click menu.
 fn part_row(
     ui: &mut egui::Ui,
@@ -3585,6 +4543,10 @@ fn part_row(
         text = text.weak();
     }
     let response = ui.selectable_label(view.selected == Some(row.part.number.as_str()), text);
+    if !row.part.category.is_empty() {
+        ui.label(egui::RichText::new(format!("[{}]", row.part.category)).small().weak())
+            .on_hover_text("Category");
+    }
     let response = if row.shown.is_none() && row.latest.is_some() {
         response.on_hover_text("Not in the chosen configuration")
     } else {
@@ -3597,6 +4559,18 @@ fn part_row(
     if let Some(lock) = &row.lock {
         ui.add(Icon::Locked.image(14.0))
             .on_hover_text(format!("Checked out to {}", lock.display()));
+    }
+    if let Some(revision) = &row.mfg {
+        let mut text = format!("Manufacturing {} ({:?}, based on {})", revision.id, revision.state, revision.engineering);
+        if let Some(folder) = &row.mfg_lock {
+            text.push_str(&format!("; checked out to {}", folder.display()));
+        }
+        let tint = if revision.state == RevisionState::Released {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_white_alpha(120)
+        };
+        ui.add(Icon::Manufacturing.image(14.0).tint(tint)).on_hover_text(text);
     }
     if let Some(origin) = &row.part.origin {
         ui.add(Icon::ExternalProject.image(14.0)).on_hover_text(format!(
@@ -3653,11 +4627,14 @@ mod tests {
                 kind,
                 file_stem: number.to_owned(),
                 description: String::new(),
+                category: String::new(),
                 origin: None,
             },
             latest: None,
             shown: None,
             lock: None,
+            mfg: None,
+            mfg_lock: None,
             bom: bom
                 .iter()
                 .map(|(number, qty)| BomEntry {

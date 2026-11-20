@@ -30,6 +30,15 @@ pub enum HistoryAction {
     ReleaseSelected,
     /// The release state of a copied revision followed its source project.
     StateSynced,
+    /// A file added to a released revision afterwards (see `core::addenda`).
+    AddendumAdded,
+    /// Manufacturing revisions (see `core::manufacturing`).
+    MfgCreated,
+    MfgFilesAdded,
+    MfgOrderChanged,
+    MfgCheckedIn,
+    MfgReleased,
+    MfgRevised,
 }
 
 impl HistoryAction {
@@ -47,6 +56,13 @@ impl HistoryAction {
             Self::Imported => "Copied from project",
             Self::ReleaseSelected => "Release in use",
             Self::StateSynced => "State from source project",
+            Self::AddendumAdded => "Added after release",
+            Self::MfgCreated => "Mfg created",
+            Self::MfgFilesAdded => "Mfg files added",
+            Self::MfgOrderChanged => "Mfg order items",
+            Self::MfgCheckedIn => "Mfg checked in",
+            Self::MfgReleased => "Mfg released",
+            Self::MfgRevised => "Mfg revised",
         }
     }
 }

@@ -234,6 +234,7 @@ impl Project {
             kind,
             file_stem: file_stem.to_owned(),
             description: description.to_owned(),
+            category: String::new(),
             origin: None,
         };
         let part_dir = self.part_dir(&number);
@@ -247,6 +248,20 @@ impl Project {
         read_toml(&self.part_dir(number).join("part.toml"))
     }
 
+    /// Sets the category tag of a part (e.g. `tool`, `rig`); an empty value clears it. Works for
+    /// parts from other projects too: the tag is only used here to group and filter.
+    pub fn set_category(&self, number: &str, category: &str) -> Result<Part> {
+        let mut part = self.part(number)?;
+        let category = category.trim();
+        ensure!(
+            !category.contains(['\n', '\r']),
+            "a category must be a single line"
+        );
+        part.category = category.to_owned();
+        write_toml(&self.part_dir(number).join("part.toml"), &part)?;
+        Ok(part)
+    }
+
     /// Where an external part comes from (`None` for this project's own parts).
     pub fn origin(&self, number: &str) -> Option<super::model::PartOrigin> {
         self.part(number).ok()?.origin
@@ -258,7 +273,7 @@ impl Project {
 
     /// Refuses changes to a part copied from another project: that project owns its revisions
     /// and release states.
-    fn ensure_own(&self, number: &str) -> Result<()> {
+    pub(crate) fn ensure_own(&self, number: &str) -> Result<()> {
         if let Some(origin) = self.origin(number) {
             anyhow::bail!(
                 "{number} comes from project {} ({}); change it there, then choose its new release here",
@@ -1178,6 +1193,7 @@ impl Project {
                 workspace.display()
             );
         }
+        super::manufacturing::ensure_not_mfg_locked(self, number)?;
         let blockers = self.delete_blockers(number)?;
         ensure!(
             blockers.is_empty(),
@@ -1504,7 +1520,7 @@ pub(crate) fn set_writable(path: &Path, writable: bool) -> Result<()> {
     Ok(())
 }
 
-fn safe_name(value: &str) -> bool {
+pub(crate) fn safe_name(value: &str) -> bool {
     !value.is_empty()
         && value != "."
         && value != ".."
@@ -1512,7 +1528,7 @@ fn safe_name(value: &str) -> bool {
         && !value.contains('\\')
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
@@ -1581,6 +1597,35 @@ mod tests {
         );
         assert!(temp.path().join("edm-project.toml").is_file());
         assert!(!temp.path().join("edm.db").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn category_tags_round_trip_and_filter() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let model = temp.path().join("model.sc");
+        fs::write(&model, b"model")?;
+        let jig = project.create_part("Drill jig", PartKind::Part, "TEL-0001_jig", "", &[model.clone()])?;
+        project.create_part("Tube", PartKind::Part, "TEL-0002_tube", "", &[model])?;
+        // No category: nothing is written, so old and new part.toml files look the same.
+        let text = fs::read_to_string(project.part_dir(&jig.number).join("part.toml"))?;
+        assert!(!text.contains("category"));
+        assert_eq!(project.set_category(&jig.number, " tool ")?.category, "tool");
+        assert_eq!(project.part(&jig.number)?.category, "tool");
+        let tools: Vec<String> = project
+            .list_parts()?
+            .into_iter()
+            .filter(|part| part.has_category("Tool"))
+            .map(|part| part.number)
+            .collect();
+        assert_eq!(tools, vec![jig.number.clone()]);
+        assert_eq!(project.list_parts()?.iter().filter(|part| part.has_category("")).count(), 2);
+        assert!(project.set_category(&jig.number, "a\nb").is_err());
+        assert_eq!(project.set_category(&jig.number, "")?.category, "");
+        // A part.toml from an older version (no category field) still loads.
+        let old: Part = toml::from_str("number = \"TEL-0009\"\nname = \"Old\"\nkind = \"part\"\nfile_stem = \"old\"\n")?;
+        assert!(old.category.is_empty());
         Ok(())
     }
 
