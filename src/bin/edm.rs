@@ -1243,7 +1243,9 @@ fn run() -> Result<()> {
                 .iter()
                 .find(|f| f.name.ends_with(".sc"))
                 .context("revision has no .sc model")?;
-            generate_previews(&project.config.solidcraft_cli, dir.join(&model.name), &dir)?;
+            if let Some(problem) = generate_previews(&project.config.solidcraft_cli, dir.join(&model.name), &dir)? {
+                eprintln!("warning: {problem}");
+            }
             println!("Generated previews in {}", dir.display());
         }
         Command::Demo { project } => {

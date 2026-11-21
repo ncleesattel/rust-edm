@@ -1,19 +1,35 @@
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 const DESKTOP_ENTRY: &str = "io.tangencylabs.solidcraft.desktop";
 
+/// Seconds a preview may take before SolidCraft is stopped, unless `EDM_PREVIEW_TIMEOUT` says
+/// otherwise. Its mesh export can hang on some imported bodies.
+const PREVIEW_TIMEOUT_SECONDS: u64 = 120;
+
+fn preview_timeout() -> Duration {
+    let seconds = std::env::var("EDM_PREVIEW_TIMEOUT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(PREVIEW_TIMEOUT_SECONDS);
+    Duration::from_secs(seconds)
+}
+
+/// Makes `model.3mf` and `iso.png` in `output_dir`; see [`generate_previews_to`].
 pub fn generate_previews(
     cli: impl AsRef<Path>,
     model: impl AsRef<Path>,
     output_dir: impl AsRef<Path>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let output_dir = output_dir.as_ref();
     generate_previews_to(
         cli,
@@ -23,27 +39,32 @@ pub fn generate_previews(
     )
 }
 
+/// Makes the ISO image and then the 3MF mesh of `model`. An error means no image was made;
+/// `Ok(Some(problem))` that only the image was (the 3MF export failed or did not finish, and
+/// any old `model_3mf` is removed so it does not show outdated geometry).
 pub fn generate_previews_to(
     cli: impl AsRef<Path>,
     model: impl AsRef<Path>,
     model_3mf: impl AsRef<Path>,
     iso_png: impl AsRef<Path>,
-) -> Result<()> {
-    let cli = cli.as_ref();
-    let model = model.as_ref();
-    let model_3mf = model_3mf.as_ref();
-    let iso_png = iso_png.as_ref();
-    run(
-        cli,
-        &[
-            "run",
-            "--in",
-            path_arg(model)?,
-            "--out",
-            path_arg(&model_3mf)?,
-        ],
-    )?;
-    run(
+) -> Result<Option<String>> {
+    previews_within(
+        cli.as_ref(),
+        model.as_ref(),
+        model_3mf.as_ref(),
+        iso_png.as_ref(),
+        preview_timeout(),
+    )
+}
+
+fn previews_within(
+    cli: &Path,
+    model: &Path,
+    model_3mf: &Path,
+    iso_png: &Path,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    run_within(
         cli,
         &[
             "snapshot",
@@ -54,19 +75,72 @@ pub fn generate_previews_to(
             "--view",
             "iso",
         ],
-    )?;
-    Ok(())
+        timeout,
+    )
+    .context("making the ISO image")?;
+    let mesh = run_within(
+        cli,
+        &[
+            "run",
+            "--in",
+            path_arg(model)?,
+            "--out",
+            path_arg(&model_3mf)?,
+        ],
+        timeout,
+    );
+    match mesh {
+        Ok(()) => Ok(None),
+        Err(error) => {
+            let _ = fs::remove_file(model_3mf);
+            Ok(Some(format!("no model.3mf: {error:#}")))
+        }
+    }
 }
 
+/// Runs the SolidCraft CLI for a preview, stopping it when it takes longer than the preview
+/// timeout.
 pub fn run(cli: &Path, arguments: &[&str]) -> Result<()> {
-    let output = Command::new(cli)
+    run_within(cli, arguments, preview_timeout())
+}
+
+fn run_within(cli: &Path, arguments: &[&str], timeout: Duration) -> Result<()> {
+    let mut child = Command::new(cli)
         .args(arguments)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("starting SolidCraft CLI {}", cli.display()))?;
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(stderr) = stderr.as_mut() {
+            let _ = stderr.read_to_string(&mut text);
+        }
+        text
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "SolidCraft CLI did not finish `{}` within {} s and was stopped (EDM_PREVIEW_TIMEOUT sets the limit)",
+                arguments.first().copied().unwrap_or_default(),
+                timeout.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stderr = reader.join().unwrap_or_default();
     ensure!(
-        output.status.success(),
+        status.success(),
         "SolidCraft CLI failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
+        stderr.trim()
     );
     Ok(())
 }
@@ -373,7 +447,33 @@ pub(crate) fn spawn_detached(command: &mut Command) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
+
+    #[test]
+    fn a_hanging_3mf_export_is_stopped_and_the_image_kept() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cli = temp.path().join("solidcraft-cli");
+        // `snapshot` writes its --out at once, `run` hangs like SolidCraft's mesh export can.
+        fs::write(
+            &cli,
+            "#!/bin/sh\nif [ \"$1\" = snapshot ]; then echo png > \"$5\"; exit 0; fi\nexec sleep 30\n",
+        )?;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755))?;
+        let model = temp.path().join("model.sc");
+        fs::write(&model, "design")?;
+        let (model_3mf, iso_png) = (temp.path().join("model.3mf"), temp.path().join("iso.png"));
+        fs::write(&model_3mf, "old mesh")?;
+        let started = Instant::now();
+        let problem = previews_within(&cli, &model, &model_3mf, &iso_png, Duration::from_millis(500))?;
+        assert!(started.elapsed() < Duration::from_secs(10), "the export was not stopped");
+        let problem = problem.expect("the 3MF export is reported");
+        assert!(problem.contains("did not finish `run`"), "{problem}");
+        assert!(iso_png.is_file());
+        assert!(!model_3mf.exists(), "an outdated model.3mf is removed");
+        Ok(())
+    }
 
     #[test]
     fn splits_desktop_exec_lines_and_drops_field_codes() {

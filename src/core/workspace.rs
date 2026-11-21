@@ -1226,10 +1226,15 @@ pub fn checkin_report(project: &Project, workspace: impl AsRef<Path>) -> Result<
                 &preview_3mf,
                 &preview_png,
             ) {
-                Ok(()) => {
+                Ok(None) => {
                     files.push((preview_3mf.clone(), "model.3mf".to_owned()));
                     files.push((preview_png.clone(), "iso.png".to_owned()));
-                    generated_previews = Some((preview_3mf, preview_png));
+                    generated_previews = Some(vec![("model.3mf", preview_3mf), ("iso.png", preview_png)]);
+                }
+                Ok(Some(problem)) => {
+                    eprintln!("warning: only the ISO image was made for {}, {problem}", entry.number);
+                    files.push((preview_png.clone(), "iso.png".to_owned()));
+                    generated_previews = Some(vec![("iso.png", preview_png)]);
                 }
                 Err(error) => eprintln!(
                     "warning: could not generate previews for {}: {error:#}",
@@ -1262,8 +1267,8 @@ pub fn checkin_report(project: &Project, workspace: impl AsRef<Path>) -> Result<
         }
         let revision = revision_result?;
         entry.revision = revision.id.clone();
-        if let Some((preview_3mf, preview_png)) = generated_previews {
-            for (name, path) in [("model.3mf", preview_3mf), ("iso.png", preview_png)] {
+        if let Some(previews) = generated_previews {
+            for (name, path) in previews {
                 let tracked = WorkspaceFile {
                     project_name: name.to_owned(),
                     workspace_name: path.file_name().unwrap().to_string_lossy().into_owned(),

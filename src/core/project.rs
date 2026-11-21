@@ -1374,10 +1374,13 @@ impl Project {
             directory.join(&model.name),
             directory,
         ) {
-            Ok(()) => {
+            Ok(problem) => {
+                if let Some(problem) = problem {
+                    eprintln!("warning: SolidCraft made only the ISO image, {problem}");
+                }
                 for name in ["model.3mf", "iso.png"] {
+                    files.retain(|file| file.name != name);
                     if let Ok(sha256) = Self::hash_file(directory.join(name)) {
-                        files.retain(|file| file.name != name);
                         files.push(RevisionFile {
                             name: name.to_owned(),
                             sha256,

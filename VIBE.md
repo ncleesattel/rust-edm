@@ -164,7 +164,7 @@ All types are `serde`-serializable and stored as TOML.
 3. Creates `parts/<number>/part.toml`.
 4. Creates `parts/<number>/A.1/` with copied source files. The `.sc` file is renamed to `model.sc`.
 5. Reads the BOM from the `.sc` file (if assembly) using `PartResolver`.
-6. Generates previews (`model.3mf`, `iso.png`) via `solidcraft-cli`. On failure, warns but continues.
+6. Generates previews (`iso.png` first, then `model.3mf`) via `solidcraft-cli`. On failure, warns but continues. Each preview call is stopped after 120 s (`EDM_PREVIEW_TIMEOUT` seconds overrides it), because SolidCraft's mesh export can hang on some imported bodies (e.g. a STEP part with many B-spline faces); then only `iso.png` is kept and there is no `model.3mf`.
 7. Writes `rev.toml` with SHA-256 hashes of all files.
 
 ### 5.2 Revision Lifecycle
@@ -342,6 +342,7 @@ Check-out relinks new entries children-first (`checkin_order`), so a sub-assembl
 
 - `solidcraft-cli run --in <model.sc> --out <model.3mf>` — export 3MF
 - `solidcraft-cli snapshot --in <model.sc> --out <iso.png> --view iso` — ISO snapshot
+- Both preview calls go through `solidcraft::run`, which kills them after the preview timeout (see 5.1 step 6); scripts (`run_script`, imports, assembly builds) have no limit
 - `solidcraft-cli run <script.json> --save <output.sc>` — run a JSON script to create geometry
 
 If `solidcraft-cli` is missing or fails, previews are skipped with a warning. The CLI path is configured in `edm-project.toml` (`solidcraft_cli` field).
