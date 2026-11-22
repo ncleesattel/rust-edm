@@ -1263,6 +1263,15 @@ fn run() -> Result<()> {
                 for child in project.effective_bom(&number, &revision)? {
                     println!("    {} × {}", child.number, child.qty);
                 }
+                let directory = project.revision_dir(&number, &revision.id);
+                for file in &revision.files {
+                    let lower = file.name.to_ascii_lowercase();
+                    if lower.ends_with(".step") || lower.ends_with(".stp") {
+                        let schema = rust_edm::core::stepfile::step_schema(directory.join(&file.name))
+                            .map_or_else(|| "STEP (no schema in the header)".to_owned(), |schema| schema.label());
+                        println!("    {}  {schema}", file.name);
+                    }
+                }
                 for item in addenda::addenda(&project, &number, &revision.id)? {
                     let note = if item.note.is_empty() {
                         String::new()

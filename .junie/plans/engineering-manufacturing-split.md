@@ -5,290 +5,293 @@ sessionId: session-261120-112124-ytus
 # Requirements
 
 ### Overview & Goals
-All requested changes are **feasible** with the current files-and-TOML design and need no new dependencies:
+All four requests are **feasible**. None of them needs a new crate: `image` is already a dependency.
 
-| Request | Feasibility | Notes |
-|---|---|---|
-| Group Files + Manufacturing in the Files tab (as in `manu.png`) | Trivial | GUI-only: the Manufacturing detail tab is removed, and its content is shown below the engineering files |
-| PrusaSlicer default `flatpak run com.prusa3d.PrusaSlicer` | Trivial | Used when the Settings field is empty, in `slicer.rs` |
-| Ribbon `Project, Design, Make, Build, View` | High | Adds one `RibbonTab` and changes the left panel for each tab |
-| Project tab with Specification / Technical Documents / Analysis Reports | High | New `docs/<category>/` folders with a `docs.toml` log, no release |
-| Build with its own folder, STEP import, delete, replace, no release | High | `build/` is a nested rust-edm project with releasing turned off, so the existing import, delete and replace code is reused |
-| Move existing `tool`/`rig` parts to Build | Medium | New "Move to Build" action and CLI command |
+| Request | Feasibility | Size | Notes |
+|---|---|---|---|
+| List / Structure switch in the Build part list | High | Small | Build rows already carry their BOM, so `part_tree`/`tree_node` from Design are reused |
+| Preferred CAD tool SolidCraft or FreeCAD for STEP import | High (bodies only, user choice) | Large | Tested: FreeCAD 1.1.4 flatpak (`FreeCADCmd`) imported `rut.step`, saved a valid `.FCStd` and wrote a 3MF in **1.6 s**, where SolidCraft hangs |
+| Generated files `.sc/.png/.3mf` or `.FCStd/.png/.3mf` | High | Medium | Headless FreeCAD cannot render images, so rust-edm renders `iso.png` itself from the 3MF (user choice) |
+| Keep the original STEP geometry with its version | High | Small | The importer already writes one STEP per body with the original header. `FILE_SCHEMA` gives AP203/AP214/AP242 (`rut.step` is AP242) |
 
 ### Scope
 **In scope**
-- Merge the Files and Manufacturing detail tabs into **Files**.
-- PrusaSlicer default command.
-- Five ribbon tabs: Project, Design, Make, Build, View.
-- Project documents in three fixed categories.
-- A Build area with its own items, STEP import, new part, add/replace/remove files, delete, open in SolidCraft, viewer.
-- A Move to Build command.
-- The category tag is removed from the Design UI.
-- CLI commands and `VIBE.md`.
+- List/Structure toggle in the Build tab.
+- Project setting **CAD tool**: SolidCraft (default) or FreeCAD, plus FreeCAD command lines.
+- STEP import with FreeCAD: each body becomes a part with `model.FCStd`, `model.3mf` and `iso.png`.
+- Opening FreeCAD parts in FreeCAD (Design and Build), with previews made again on check-in or Regenerate previews.
+- Rust ISO PNG renderer, also used when SolidCraft's PNG step fails.
+- `model.step` (the original body geometry) stored with every imported part, and the STEP AP/schema shown in the Files tab and `edm show`.
 
-**Out of scope**
-- Versions and releases for project documents or Build items.
-- Manufacturing data (Make) for Build items.
-- Build items in Design BOMs, baselines or release configurations.
-- Workspace check-out/in for Build items (they are edited in place).
+**Out of scope (user choice: FreeCAD for single bodies only)**
+- FreeCAD assemblies: no `.FCStd` assemblies, App::Link rewriting or BOMs read from FreeCAD files. Assemblies still need SolidCraft.
+- Converting existing `.sc` parts to FreeCAD or the other way round.
+- Starting the FreeCAD window off-screen to take screenshots.
 
 ### User Stories
-- As a manufacturing engineer, I want engineering and manufacturing files on one Files tab, so that I see everything for a part in one place.
-- As a user, I want PrusaSlicer to start through flatpak without any setup.
-- As a project lead, I want to keep specifications, technical documents and analysis reports at project level, apart from the parts.
-- As a builder, I want to import or create fixtures, protective plates and holding devices in a separate Build area without a release process, and to delete or replace them freely.
-- As a user, I want to move parts I tagged as `tool`/`rig` into Build.
+- As a builder, I want the Build list to show List and Structure like Design, so that imported fixture assemblies are not confusing.
+- As a user, I want to choose FreeCAD as my CAD tool, so that STEP imports produce `.FCStd` files I can edit in FreeCAD.
+- As an engineer, I want the original STEP of each body kept in Files with its AP version, so that I can pass on the exact source geometry.
 
 ### Functional Requirements
-- **Files tab**
-  - The top area lists the engineering files and the addenda, unchanged.
-  - Below a resizable separator, the former Manufacturing content follows: start/revise data, Open in PrusaSlicer, files with Open folder, order items, and addenda.
-  - The "Manufacturing" detail tab is removed. Actions that used to switch to it (order items, check-in) now switch to Files.
-- **PrusaSlicer**
-  - If `prusaslicer` in `edm-project.toml` is empty, rust-edm runs `flatpak run com.prusa3d.PrusaSlicer <file>`.
-  - The Settings field shows this default as its hint.
-  - **Use found** still fills the field from the desktop entry or the PATH.
-- **Ribbon**
-  - **Project**
-    - The left panel shows the three document categories instead of the part list. The centre shows the documents of the selected category: name, date, user, note, Open, Replace, Delete.
-    - Ribbon groups: Project (new/open/refresh), Documents (Add, Replace, Delete, Open folder), Workspace (set, configuration, open folder, status, check in), Baselines, Settings.
-    - The part-level buttons Check out, Add to workspace and Remove from workspace move to **Design → Workspace**, because no part can be selected on the Project tab.
-  - **Design / Make**
-    - These keep the part list and the detail tabs (Info, Files, History, BOM, Where used, Viewer).
-    - Design gets **Move to Build** in its Edit group.
-    - The category field, column and filter are removed.
-  - **Build**
-    - The left panel lists the Build items. The centre has the tabs Info, Files and Viewer.
-    - Ribbon: New part, Import STEP, Add/Replace files, Remove file, Delete, Open in SolidCraft, Regenerate previews, Open folder.
-    - There are no Release, Revise, Check out, BOM release or Make actions.
-  - **View**: unchanged. It works on the shown item in Design, Make and Build.
-- **Project documents**
-  - Adding a file whose name already exists asks you to Replace it. The old file is kept under `docs/<category>/.replaced/`.
-  - Deleting a document moves it to `deleted/docs/`.
-  - Each action is logged in `docs.toml` (SHA-256, time, user, note).
-- **Build**
-  - The data is stored in `build/`, a nested project, created the first time it is needed. It has its own numbers `<prefix>-B0001` and no release states.
-  - STEP import works there with the same dialog and options as in Design.
-  - Replacing a file overwrites it in the item's single revision, and the previews are regenerated if the model changed.
-  - Deleting an item moves it to `build/deleted/`.
-- **Move to Build**
-  - This copies the latest revision files of a Design part into a new Build item (name, description and files) and then deletes the part in Design (moved to `deleted/`).
-  - It is refused if the part is used in an assembly, is checked out, comes from another project, or has released manufacturing data.
-  - Also available on the CLI.
+- **Build list**
+  - The Build header has the same `List` / `Structure` buttons as Design.
+  - Structure shows Build assemblies with their children (from the latest revision's BOM). List shows all items in number order.
+  - The choice is kept separately from the Design list.
+- **CAD tool setting**
+  - Settings and `edm settings --cad-tool solidcraft|freecad` choose the tool.
+  - FreeCAD has two commands:
+    - FreeCAD CLI: default `flatpak run --command=FreeCADCmd org.freecad.FreeCAD`.
+    - FreeCAD app: default `flatpak run org.freecad.FreeCAD`.
+  - Build inherits the setting from the parent project, like the SolidCraft settings.
+  - The tool for an existing part follows its model file (`model.sc` → SolidCraft, `model.FCStd` → FreeCAD). The setting only decides new imports, so mixed projects keep working.
+- **STEP import with FreeCAD**
+  - Every body gets `model.FCStd`, `model.3mf`, `iso.png` and `model.step`. Metadata (number, revision, description) goes into the FreeCAD document's label and properties.
+  - If the file contains assemblies, the import dialog says "FreeCAD: assemblies are not supported; the bodies are imported as separate parts". The import then creates only the leaf parts, merging identical ones, and reports a warning.
+  - Creating or building a new assembly from FreeCAD parts is refused with a clear message.
+  - The 2-minute preview time limit also applies to FreeCAD.
+- **Open / previews**
+  - "Open in SolidCraft" becomes "Open in CAD" and opens the part's model in its tool.
+  - Workspace check-out/check-in of FreeCAD parts copies `<stem>.FCStd`. On check-in, a changed file gets a new 3MF and PNG.
+- **ISO PNG renderer**
+  - It renders the 3MF mesh at 512×512 px from an isometric view: flat-shaded, light background, z-buffered.
+  - It is used for FreeCAD parts, and for SolidCraft parts whose PNG step failed or timed out (with a warning).
+- **Original STEP**
+  - Each imported part stores `model.step`, the body as written by `StepFile::write_part` with the original header. The top-level item of an import also stores the original file under its own name, unless it is a single body (then `model.step` is enough).
+  - In the Files tab, `.step`/`.stp` files (including manually added ones) show e.g. "STEP AP242 – managed model based 3D engineering" or "STEP AP214 – automotive design", plus the originating system from `FILE_NAME`.
+  - Build items may remove or replace `model.step`.
 
 ### Non-Functional Requirements
-- Backward compatible: projects without `build/` or `docs/` open unchanged. The `category` field stays in `part.toml` and is still read.
-- Release manifests and `verify` in `parts/` are not affected.
+- Backward compatible: the new config fields use serde defaults, and existing `.sc` projects behave exactly as today.
+- FreeCAD runs headless and never opens a window during import.
+- Existing release manifests and `verify` are not affected.
+
 
 # Technical Design
 
 ### Current Implementation
-- `src/gui/app.rs`:
-  - `enum RibbonTab { Project, Design, Make, View }`; `ribbon()` draws the groups for each tab (from line ~1607).
-  - `enum Tab { Info, Files, History, Bom, WhereUsed, Manufacturing, Viewer }`. `details()` draws the tabs, `Tab::Files` the file grid, and `manufacturing_tab()` the Manufacturing content.
-  - `update()` always shows `SidePanel::left("parts")` with `part_list()`.
-  - The Project tab contains part-level Check out / Add to workspace / Remove from workspace.
-  - Category: `Action::SetCategory`, the filter in `part_list`, `SUGGESTED_CATEGORIES`.
-- `src/core/slicer.rs`: `resolve_prusaslicer` uses the configured command, else `detect_prusaslicer()` (desktop entry/PATH), else an error.
-- `src/core/project.rs`: `Project::initialize/open`, `parts/` and `baselines/`, `create_part`, `add_files`, `delete_part` (moves to `deleted/`), `ensure_own`, `release_tree`, `revise`.
-- `src/core/step_import.rs`: `import_step(&Project, …)` uses only `Project` methods (`next_part_number`, `create_part`, `delete_part`). Pointing it at another `Project` is enough to import into Build.
-- `src/core/model.rs`: `ProjectConfig` with serde defaults; `Part::category`.
-- CLI: `src/bin/edm.rs` with a clap `Command` enum.
+- **Build list** (`src/gui/app.rs`):
+  - `build_list()` (~line 2781) draws a flat list of `build_rows`.
+  - Design's `part_list()` has the `flat_list` toggle and uses `part_tree(rows)` + `tree_node()` with a `PartListView`.
+  - `reload_build()` already fills `PartRow::bom`/`shown` from the latest revision, so the tree works on Build rows.
+- **STEP import** (`src/core/step_import.rs`):
+  - `import_nodes` uses `StepFile::write_part(node.definition, staging/<stem>.step)` for each body.
+  - It then runs `solidcraft::run_script` (`file.insert_step`, `component.insert_design`, `occurrence.move`, `metadata_command`) into `<stem>.sc` and calls `project.create_part(...)`.
+  - `point_links_at_project` rewrites `.sc` links (`scfile.rs`).
+  - The per-body STEP is deleted with the staging folder.
+- **STEP header**: `src/core/stepfile.rs` `StepFile` keeps the raw `header` (with `FILE_DESCRIPTION`/`FILE_NAME`/`FILE_SCHEMA`), but it is not parsed.
+- **Previews**: `solidcraft::generate_previews(cli, model, dir)` makes `iso.png` first, then `model.3mf`, with `EDM_PREVIEW_TIMEOUT` (120 s). `threemf::load_3mf` gives a `Mesh` for the viewer.
+- **`.sc` assumptions**:
+  - `Project::store_iteration` requires `model.sc` for `A.1` (project.rs:498).
+  - `build.rs` protects `model.sc|model.3mf|iso.png`.
+  - `workspace.rs` (check-out names `<stem>.sc`, check-in reads `scfile`), `demo.rs`, `external.rs`.
+  - The GUI's "Open in SolidCraft" uses `solidcraft::open_in_app`.
+- **Config** (`model.rs` `ProjectConfig`): `solidcraft_cli`, `solidcraft_app`, `prusaslicer`, `build`. `build::build_project` copies the tool settings into `build/`.
+- **FreeCAD**: `org.freecad.FreeCAD` 1.1.4 (flatpak, system) is installed. `flatpak run --command=FreeCADCmd --filesystem=<dir> org.freecad.FreeCAD script.py` ran `Part.Shape().read(step)`, `doc.saveAs(.FCStd)` and `MeshPart.meshFromShape(...).write(.3mf)`.
 
 ### Key Decisions
-- **Build is a `build/` folder in the same project (user choice).** It is a nested `Project` with its own `edm-project.toml` and `ProjectConfig::build = true`, and it is never released. `import_step`, `create_part`, `add_files`, `delete_part`, previews and the viewer therefore work without changes. `release_tree`, `revise`, `create_mfg` and the workspace check-out refuse to run when `config.build` is set.
-- **Build config is inherited.** The nested config takes `solidcraft_cli`, `solidcraft_app`, `user` and `prusaslicer` from the parent at open time, so Settings only has to be set once. Its prefix is `<prefix>-B` and its name is `<name> Build`.
-- **Project documents are plain folders with a log (user choice).** They are in `docs/<category>/` with `docs.toml`, and replaced files are kept in `.replaced/`.
-- **Tagged parts move with a Move to Build command (user choice).** The category UI is removed, and the field stays readable for compatibility.
-- **The part-level workspace buttons move to Design**, because the Project tab no longer shows parts.
-- **The PrusaSlicer default is a constant** `DEFAULT_PRUSASLICER = "flatpak run com.prusa3d.PrusaSlicer"`. It is used when the setting is empty, instead of desktop-entry detection, which stays behind **Use found**.
+- **FreeCAD handles single bodies only (user choice).** Assemblies, BOM parsing and link rewriting stay SolidCraft-only. A FreeCAD import of an assembly STEP makes the leaf bodies as separate parts, with a warning.
+- **A `CadTool` trait with two implementations (user choice).**
+  - `SolidCraft` wraps today's `solidcraft.rs` functions, with no behaviour change. `FreeCad` is new in `freecad.rs`.
+  - `cad::for_import(&config)` picks the tool for new imports. `cad::for_model(path, &config)` picks it by file extension for existing parts, so mixed projects work.
+- **rust-edm renders the ISO PNG (user choice).** A new `render.rs` draws it with a software z-buffer from `threemf::load_3mf` into an `image::RgbImage`. The PNG is therefore made *after* the 3MF for FreeCAD, and as a fallback for SolidCraft.
+- **The model file is found by name, not hard-coded.** `MODEL_FILES = ["model.sc", "model.FCStd"]` and `fn model_file(revision) -> Option<&RevisionFile>` replace the `model.sc` literals in `store_iteration`, `build.rs` and the GUI. The demo and external code stay `.sc`.
+- **The STEP schema is read on display.** `stepfile::read_header(path)` reads only the header section, which is cheap. Nothing new is stored in `rev.toml`, so manually added STEP files are covered too.
+- **The flatpak sandbox gets file access.** When a FreeCAD command starts with `flatpak run`, the backend inserts `--filesystem=<dir>` for the staging/output folder. This worked in the test for a folder under `/tmp`.
 
 ### Data Models / Contracts
 ```rust
 // model.rs
+#[derive(Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CadToolKind { #[default] SolidCraft, FreeCad }
 pub struct ProjectConfig { /* … */
-    /// A Build area: no release, revise, manufacturing or workspace check-out.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub build: bool }
-
-pub enum DocCategory { Specification, TechnicalDocuments, AnalysisReports }
-// folder names: specification, technical-documents, analysis-reports; titles for the GUI
-
-pub struct ProjectDocument { pub name: String, pub sha256: String, pub added: String,
-    pub user: String, #[serde(default)] pub note: String,
-    #[serde(default)] pub replaced: Vec<ReplacedDocument> }   // older versions in .replaced/
-pub struct ReplacedDocument { pub stored_as: String, pub sha256: String, pub replaced: String, pub user: String }
+    #[serde(default)] pub cad_tool: CadToolKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub freecad_cli: String, // "" -> DEFAULT_FREECAD_CLI
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub freecad_app: String, // "" -> DEFAULT_FREECAD_APP
+}
+pub const MODEL_FILES: [&str; 2] = ["model.sc", "model.FCStd"];
+impl Revision { pub fn model_file(&self) -> Option<&RevisionFile>; }
 ```
 ```rust
-// core/docs.rs
-pub fn documents(project: &Project, category: DocCategory) -> Result<Vec<ProjectDocument>>;
-pub fn add_documents(project, category, sources: &[PathBuf], note: &str) -> Result<Vec<ProjectDocument>>; // refuses existing names
-pub fn replace_document(project, category, name: &str, source: &Path, note: &str) -> Result<ProjectDocument>;
-pub fn delete_document(project, category, name: &str) -> Result<()>;   // -> deleted/docs/<category>/
-pub fn document_path(project, category, name) -> PathBuf;
+// core/cad.rs
+pub trait CadTool {
+    fn kind(&self) -> CadToolKind;
+    fn model_name(&self) -> &'static str;                 // "model.sc" | "model.FCStd"
+    fn supports_assemblies(&self) -> bool;                // FreeCad: false
+    /// One body: STEP -> model, with number/revision/description metadata.
+    fn import_body(&self, step: &Path, model: &Path, meta: &ModelMeta) -> Result<()>;
+    /// SolidCraft only; FreeCad returns an "assemblies need SolidCraft" error.
+    fn build_assembly(&self, children: &[AssemblyChild], model: &Path, meta: &ModelMeta) -> Result<()>;
+    /// model.3mf + iso.png into `dir`; Ok(Some(warning)) on a soft failure (timeout).
+    fn previews(&self, model: &Path, dir: &Path) -> Result<Option<String>>;
+    fn open(&self, model: &Path) -> Result<()>;           // detached
+}
+pub fn for_import(config: &ProjectConfig) -> Box<dyn CadTool>;
+pub fn for_model(model: &Path, config: &ProjectConfig) -> Result<Box<dyn CadTool>>;
 
-// core/build.rs
-pub const BUILD_DIR: &str = "build";
-pub fn build_project(project: &Project) -> Result<Project>;       // open or initialise build/, inherit tool settings
-pub fn has_build(project: &Project) -> bool;
-pub fn replace_file(build: &Project, number: &str, source: &Path) -> Result<Revision>; // overwrite + previews if .sc
-pub fn move_to_build(project: &Project, number: &str) -> Result<Part>; // returns the new Build part
+// core/freecad.rs
+pub const DEFAULT_FREECAD_CLI: &str = "flatpak run --command=FreeCADCmd org.freecad.FreeCAD";
+pub const DEFAULT_FREECAD_APP: &str = "flatpak run org.freecad.FreeCAD";
+// Python scripts written to the staging dir, run with the preview timeout:
+//   import: Part.Shape().read(step); doc.addObject("Part::Feature"); label + metadata; saveAs(model)
+//   3mf:    MeshPart.meshFromShape(Shape, LinearDeflection=0.05, AngularDeflection=0.3).write(3mf)
 
-// core/slicer.rs
-pub const DEFAULT_PRUSASLICER: &str = "flatpak run com.prusa3d.PrusaSlicer";
-// resolve_prusaslicer("") -> DEFAULT_PRUSASLICER (no error any more)
+// core/render.rs
+pub fn render_iso_png(mesh: &threemf::Mesh, out: &Path, size: u32) -> Result<()>;
+
+// core/stepfile.rs
+pub struct StepHeader { pub schema: String, pub protocol: Option<&'static str>, // "AP203" | "AP214" | "AP242"
+    pub title: Option<&'static str>, pub originating_system: String, pub description: String }
+pub fn read_header(path: &Path) -> Result<StepHeader>;
+// CONFIG_CONTROL_DESIGN -> AP203, AUTOMOTIVE_DESIGN -> AP214, AP242_* -> AP242
 ```
-Guards: `Project::release_tree`, `revise`, `roll_back`, `manufacturing::create_mfg` and `workspace::checkout` call `ensure_not_build()`, which gives the error "Build items have no release process".
 
 ### Proposed Changes
-- **Files tab (`app.rs`)**: remove `Tab::Manufacturing` and its title. `Tab::Files` draws the existing file grid, then `ui.separator()` with a resizable area (`egui::TopBottomPanel::bottom` inside the central panel, or `egui::Resize`), then the existing `manufacturing_tab()` content. References to `Tab::Manufacturing` become `Tab::Files`.
-- **Ribbon (`app.rs`)**: add `RibbonTab::Build` between Make and View, and change the groups as described in Requirements. In `update()`, the left panel depends on the tab: `docs_panel()` for Project, `part_list()` for Design/Make, `build_list()` for Build. The centre is `docs_view()`, `details()` or `build_details()` (Info/Files/Viewer, reusing the file grid and `viewer`).
-- **App state**: new fields `build: Option<Project>`, `build_rows: Vec<PartRow>`, `build_selected`, `doc_category` and `docs`. `reload()` also loads them. New `Action`s:
-  - `AddDocuments`, `ReplaceDocument(DocCategory, String)`, `DeleteDocument(..)`, `OpenDocsFolder`
-  - `BuildNewPart`, `BuildImportStep`, `BuildAddFiles`, `BuildRemoveFile(String)`, `BuildDelete`, `BuildOpenInSolidCraft`, `BuildPreviews`, `BuildOpenFolder`
-  - `MoveToBuild`
-- **STEP import dialog**: it gets a target (`Design`/`Build`) and runs `import_step` on `self.project` or on the build project.
-- **Category**: remove `Action::SetCategory`, the filter and the column in the GUI. CLI `category`/`list --category` stay for reading old tags.
-- **CLI (`edm.rs`)**:
-  - `doc list|add|replace|delete <project> <category> …`
-  - `build list|new|import|add|remove|delete|previews <project> …`
-  - `move-to-build <project> <number>`
-- **Icons**: new Tabler SVGs `build` (hammer), `document` and `move` in `assets/icons/`, registered in `ribbon::Icon`.
+- **Build list (`app.rs`)**
+  - Add the field `build_flat_list: bool` (default `true`).
+  - `build_list()` gets the same List/Structure header as `part_list()`. Structure calls `part_tree(&self.build_rows)` and `tree_node(...)` with a `PartListView` over the Build rows.
+  - A `PartListView::build` flag makes `part_row` hide Design-only markers (workspace, mfg, lock).
+  - The click selects `build_selected` instead of `selected`.
+- **STEP schema**
+  - `stepfile::read_header` reads the file up to `ENDSEC;` of the header and maps the schema name to an AP.
+  - The Files grids (Design `Tab::Files`, `build_details`) show a weak label after `.step`/`.stp` names, and `edm show` prints it.
+- **Keep the STEP**: in `import_nodes`, the per-body `<stem>.step` from `write_part` is passed to `create_part` as `model.step`. The top-level item of a multi-node import also gets the original file under its own name.
+- **Renderer (`render.rs`)**
+  - Fixed isometric camera (azimuth 45°, elevation 35.26°), mesh fitted to 90 % of the image, and Lambert flat shading from one light plus ambient light.
+  - A z-buffer triangle fill into `image::RgbImage`, saved as PNG.
+  - `solidcraft::generate_previews` uses it when its PNG step fails but a 3MF exists.
+- **CadTool refactor**
+  - New `cad.rs`. `SolidCraft` implements the trait using `run_script`, `generate_previews` and `open_in_app`.
+  - `step_import::import_nodes`, `build::regenerate_previews`/`replace_files`, the workspace preview/open calls, `edm preview` and the GUI "Open in …" go through `cad::for_model`/`for_import`.
+  - `model.sc` literals become `Revision::model_file()`/`MODEL_FILES`. `store_iteration` accepts either model for `A.1`, and `build.rs` protects both.
+- **FreeCAD backend (`freecad.rs`)**
+  - It writes small Python scripts and runs the CLI command via `exec_arguments`, adding `--filesystem=` for flatpak, with the preview timeout and error output in the error context.
+  - `previews`: run the 3MF script, then `render_iso_png`.
+  - `open`: `spawn_detached(app model.FCStd)`.
+  - In `import_nodes`, when `!tool.supports_assemblies()`, assembly nodes are skipped. Only leaf nodes are imported (one part per distinct body), and a warning is added to `ImportReport.warnings`.
+- **Workspace (`workspace.rs`)**
+  - Check-out copies the revision's model file as `<stem>.<ext>`.
+  - Check-in recognises `<stem>.FCStd` as the part's model, skips `scfile` link parsing for it (empty BOM), and regenerates previews via the tool.
+  - `create_assembly_file` and adding FreeCAD parts to SolidCraft assemblies are refused with "assemblies need SolidCraft".
+- **Settings**
+  - GUI Settings dialog: a "CAD tool" combo (SolidCraft/FreeCAD), plus FreeCAD CLI and FreeCAD app fields with the defaults as hints.
+  - CLI: `edm settings --cad-tool --freecad-cli --freecad-app`.
+  - `build::build_project` copies the three new fields.
+  - The Design/Build ribbon labels read "Open in SolidCraft"/"Open in FreeCAD" according to the selected part's model.
+- **Docs**: `VIBE.md` covers the CAD tool setting, FreeCAD limits, `model.step`, the STEP AP label, the renderer and the Build Structure view.
 
 ### File Structure
 ```
-src/core/model.rs      (modified: ProjectConfig::build, DocCategory, ProjectDocument)
-src/core/docs.rs       (new)
-src/core/build.rs      (new)
-src/core/mod.rs        (modified)
-src/core/project.rs    (modified: ensure_not_build guards)
-src/core/manufacturing.rs, workspace.rs (modified: guards)
-src/core/slicer.rs     (modified: DEFAULT_PRUSASLICER)
-src/bin/edm.rs         (modified: doc, build, move-to-build)
-src/gui/app.rs, ribbon.rs (modified)
-assets/icons/*.svg     (new: build, document, move)
-VIBE.md                (modified)
+src/core/model.rs        (modified: CadToolKind, config fields, MODEL_FILES, Revision::model_file)
+src/core/cad.rs          (new: CadTool trait, SolidCraft impl, for_import/for_model)
+src/core/freecad.rs      (new: FreeCAD backend + Python scripts)
+src/core/render.rs       (new: ISO PNG software renderer)
+src/core/stepfile.rs     (modified: read_header / StepHeader)
+src/core/step_import.rs  (modified: CadTool, model.step, leaf-only import for FreeCAD)
+src/core/solidcraft.rs   (modified: PNG fallback via render.rs)
+src/core/project.rs, build.rs, workspace.rs (modified: model_file instead of "model.sc")
+src/core/mod.rs          (modified)
+src/bin/edm.rs           (modified: settings flags, show prints STEP AP)
+src/gui/app.rs           (modified: Build List/Structure, Settings, STEP label, Open in CAD)
+VIBE.md                  (modified)
 ```
-On-disk layout:
+On-disk result of a FreeCAD import:
 ```
-<project>/
-  edm-project.toml
-  parts/ … baselines/ … deleted/
-  docs/specification/docs.toml + *.pdf (+ .replaced/)
-  docs/technical-documents/…
-  docs/analysis-reports/…
-  build/edm-project.toml (build = true, prefix TEL-B)
-  build/parts/TEL-B0001/A.1/model.sc, iso.png, model.3mf
-  build/deleted/…
+parts/TEL-0012/A.1/model.FCStd, model.3mf, iso.png, model.step, rev.toml
+edm-project.toml: cad_tool = "freecad"
 ```
 
 ### Architecture Diagram
 ```mermaid
 graph LR
-  RT[RibbonTab] -->|Project| DP[docs_panel + docs_view]
-  RT -->|Design Make| PL[part_list + details]
-  RT -->|Build| BL[build_list + build_details]
-  DP --> DOCS[core docs.rs]
-  PL --> PRJ[Project parts/]
-  BL --> BLD[core build.rs]
-  BLD --> BP[nested Project build/]
-  SI[step_import] --> PRJ
-  SI --> BP
-  PRJ -->|move_to_build| BP
+  SI[step_import] --> SF[stepfile write_part + read_header]
+  SI -->|for_import| CT[CadTool]
+  WS[workspace + build.rs] -->|for_model| CT
+  GUI[app.rs Open in CAD] -->|for_model| CT
+  CT --> SC[SolidCraft solidcraft-cli]
+  CT --> FC[FreeCAD FreeCADCmd]
+  FC -->|3MF| R[render.rs iso.png]
+  SC -.->|PNG fallback| R
 ```
 
 ### Risks
-- **The nested project inside the root**: `Project::open` on the root must not treat `build/` as parts. It only scans `parts/`, so this is safe, and a test checks it. Opening `build/` directly in the GUI also works.
-- **Replacing a model in Build**: there is no release, so the single revision is edited in place. `add_files` must accept the InWork revision, and its iteration behaviour is kept (an iteration bump is fine as history).
-- **Move to Build** loses Design history. Mitigation: the part goes to `deleted/` (recoverable), and the Build item's description records "moved from TEL-0007 A.2".
-- **Flatpak missing**: with an empty setting, the start fails with "flatpak not found — set the PrusaSlicer command in Settings".
+- **Wide `.sc` assumptions in `workspace.rs` (2.3k lines).** Mitigation: route only the model-name, preview and open paths through `CadTool`, keep `scfile` parsing for `.sc` only, and add tests for a FreeCAD check-out/check-in using a fake `FreeCADCmd` script.
+- **FreeCAD STEP import of assemblies** loses positions and structure (by design). The dialog and report say so clearly.
+- **Flatpak start-up time and sandbox.** The first run takes about 1–2 s. A missing `--filesystem` access would cause "file not found", so the backend always adds it for its folders and the error message shows the command.
+- **Renderer quality** is simpler than SolidCraft's PNG (no edges or anti-aliasing). Mitigation: 2× supersampling, then downscaling with `image::imageops`.
+- **Large meshes**: `load_3mf` already has a triangle limit, and rendering is O(triangles + pixels), well under a second for typical parts.
+- **Mixed projects**: a SolidCraft assembly can't use FreeCAD parts. `add_to_assembly` refuses them early with a clear message.
 
 # Testing
 
 ### Validation Approach
-Unit tests with `tempfile::tempdir()` and fake `.sc` files / fake `solidcraft-cli` scripts, following the existing tests in `project.rs`, `manufacturing.rs` and `solidcraft.rs`. Then `cargo build` (no warnings) and `cargo test`, a CLI run on a temporary project, and starting the GUI on it.
+Unit tests with `tempfile::tempdir()`, the existing `sample_step` fixture and fake CLI scripts: the `FAKE_CLI` Python stand-in in `step_import.rs`, plus a new fake `FreeCADCmd` that writes placeholder `.FCStd` and a tiny valid 3MF. Then `cargo build` (no warnings) and `cargo test`. Finally, one real run with the installed FreeCAD flatpak on `rut.step` through `edm import` on a temporary project with `cad_tool = "freecad"`, plus starting the GUI on it.
 
 ### Key Scenarios
-- `resolve_prusaslicer("")` returns `flatpak run com.prusa3d.PrusaSlicer`, and a configured value wins.
-- Docs:
-  - Adding a PDF to Specification writes `docs/specification/docs.toml` with SHA-256 and the user.
-  - Replacing it keeps the old copy in `.replaced/`.
-  - Deleting moves it to `deleted/docs/`.
-  - Adding an existing name is refused.
-- Build:
-  - `build_project` creates `build/` with `build = true` and prefix `TEL-B`, and inherits the SolidCraft CLI.
-  - `create_part` there gives `TEL-B0001`.
-  - `release_tree`, `revise` and `create_mfg` on it are refused.
-  - `delete_part` moves the item to `build/deleted/`.
-  - `replace_file` overwrites the file and updates the hash.
-- STEP import into the build project, using the existing STEP test fixture, creates `TEL-B…` items and nothing in `parts/`.
-- `move_to_build`:
-  - A free part is copied to Build and moved to `deleted/` in Design.
-  - A part used in an assembly, a checked-out part, an external part, or a part with released manufacturing data is refused.
+- Build Structure: a Build assembly with two children appears as a tree; List shows three rows. This is checked with a unit test of `part_tree` on Build rows.
+- `read_header`: AP203 (`CONFIG_CONTROL_DESIGN`), AP214 (`AUTOMOTIVE_DESIGN`) and AP242 (`AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF`) samples, plus the real `rut.step` giving AP242.
+- SolidCraft import (fake CLI) now stores `model.step` for each part and the original file on the top-level item. The existing import tests still pass.
+- `render_iso_png` on a cube mesh writes a 512×512 PNG with non-background pixels in the centre and background in the corners.
+- SolidCraft PNG failure with a 3MF present: `iso.png` is rendered by rust-edm and a warning is returned.
+- FreeCAD import (fake FreeCADCmd):
+  - A single body gives `model.FCStd`, `model.3mf`, `iso.png` and `model.step`.
+  - An assembly STEP gives only leaf parts plus a warning.
+- `cad::for_model` picks SolidCraft for `.sc` and FreeCAD for `.FCStd`. The config round-trips `cad_tool = "freecad"`, and old configs default to SolidCraft.
+- Workspace: checking out a FreeCAD part gives `<stem>.FCStd`. Checking in a changed file stores the next iteration with new previews.
+- Real FreeCAD: `rut.step` imports in seconds, and the 3MF loads in the viewer.
 
 ### Edge Cases
-- An old project without `build/`/`docs/` opens, and `list_parts` is unchanged after `build/` is created.
-- `part.toml` files with `category = "tool"` still load.
-- Existing engineering, manufacturing and slicer tests still pass.
+- `store_iteration` accepts `model.FCStd` for `A.1` and still refuses a revision without any model.
+- Build protects `model.FCStd`, but `model.step` can be removed.
+- Adding a FreeCAD part to a SolidCraft assembly is refused with "assemblies need SolidCraft".
+- A missing FreeCAD program gives a clear "not found; set the FreeCAD command in Settings" error.
+- A FreeCAD timeout stops the process after `EDM_PREVIEW_TIMEOUT`.
 
 # Delivery Steps
 
-### ✓ Step 1: Merge Files and Manufacturing tabs and set the PrusaSlicer default
-The Files tab shows the engineering files on top and the manufacturing data below, as in `manu.png`, and PrusaSlicer starts via flatpak by default.
-- In `app.rs`:
-  - Remove `Tab::Manufacturing`.
-  - Draw the `manufacturing_tab()` content below the file grid in `Tab::Files`, with a resizable separator.
-  - Redirect `Tab::Manufacturing` uses to `Tab::Files`.
-- In `slicer.rs`:
-  - Add `DEFAULT_PRUSASLICER`.
-  - `resolve_prusaslicer("")` returns it.
-  - Add a clear error when `flatpak` is missing.
-- Settings dialog: hint text shows the default; **Use found** is kept.
-- Tests: default/configured resolution; existing slicer tests still pass.
+### Step 1: List / Structure view for the Build part list
+The Build tab's left panel has the same List and Structure switch as Design, and Build assemblies show their children.
+- Add `build_flat_list` to the app state.
+- In `build_list()`, add the header toggle. Structure uses `part_tree(&self.build_rows)` and `tree_node`. Selection goes to `build_selected`.
+- Add a `build` flag to `PartListView` so `part_row` hides Design-only markers.
+- Test: `part_tree` over Build rows from a fake Build assembly.
 
-### ✓ Step 2: Project documents core and Project tab view
-The Project tab shows Specification, Technical Documents and Analysis Reports instead of the part list, and documents can be added, replaced, opened and deleted.
-- `model.rs`: `DocCategory`, `ProjectDocument`, `ReplacedDocument`.
-- New `src/core/docs.rs`:
-  - `documents`, `add_documents`, `replace_document`, `delete_document`, `document_path`
-  - Stored in `docs/<category>/docs.toml`, with `.replaced/` and `deleted/docs/`.
-- `app.rs`:
-  - `docs_panel()`/`docs_view()` replace the part list and details when `RibbonTab::Project` is active.
-  - New Documents ribbon group and doc `Action`s.
-  - Move Check out / Add to workspace / Remove from workspace to a Workspace group on Design.
-- CLI: `edm doc list|add|replace|delete`.
-- Tests: add, replace keeps old copy, delete, duplicate refused.
+### Step 2: Keep the original STEP and show its AP version
+Imported parts carry `model.step`, and every STEP file in Files shows its AP203/AP214/AP242 label.
+- `stepfile.rs`: `StepHeader` and `read_header` (schema → AP, originating system, description).
+- `step_import.rs`:
+  - Pass the per-body `write_part` output as `model.step` to `create_part`.
+  - The top-level item of a multi-node import also stores the original file.
+- GUI: Design and Build file grids show the STEP label. `edm show` prints it.
+- Tests: header samples for the three APs and `rut.step`; the import stores `model.step`; existing import tests pass.
 
-### ✓ Step 3: Build area core as a nested no-release project
-A `build/` project with `TEL-B` numbers exists, where items can be created, STEP-imported, replaced and deleted but never released.
-- `ProjectConfig::build` flag.
-- `ensure_not_build()` guards in `project.rs` (release, revise, roll back), `manufacturing::create_mfg` and `workspace::checkout`.
-- New `src/core/build.rs`:
-  - `build_project` (open or initialise, inherit tool settings)
-  - `has_build`
-  - `replace_file` (overwrite + regenerate previews for `.sc`)
-- `import_step` is reused on the build project, with no change to `step_import.rs`.
-- CLI: `edm build list|new|import|add|remove|delete|previews`.
-- Tests: init/inherit, numbering, guards, delete to `build/deleted/`, STEP import into build only, root `list_parts` unaffected.
+### Step 3: Rust ISO PNG renderer with SolidCraft fallback
+rust-edm can render `iso.png` from any 3MF itself, and it fills in when SolidCraft's PNG step fails.
+- New `src/core/render.rs`: `render_iso_png` (isometric camera, fit, z-buffer, flat shading, 2× supersampling).
+- `solidcraft::generate_previews`: if the PNG step fails or times out and the 3MF exists, render it and return a warning.
+- Tests: cube render pixels; fallback with a fake CLI whose PNG step fails.
 
-### ✓ Step 4: Build ribbon tab and Build view in the GUI
-The ribbon reads Project, Design, Make, Build, View, and the Build tab shows its own item list and details.
-- Add `RibbonTab::Build` with the groups:
-  - Create: New part, Import STEP
-  - Edit: Add/Replace files, Remove file, Delete
-  - Open: Open in SolidCraft, Regenerate previews, Open folder
-- App state `build`, `build_rows` and `build_selected`, loaded in `reload()`. `build_list()` is the left panel and `build_details()` has the Info/Files/Viewer tabs, reusing the file grid and viewer.
-- The STEP import and New part dialogs get a Design/Build target.
-- View tab actions work on the shown Build item.
-- New icons `build`, `document` and `move` in `assets/icons/` + `ribbon::Icon`.
+### Step 4: CadTool abstraction with the SolidCraft implementation and CAD settings
+All CAD calls go through a `CadTool` trait. SolidCraft behaves exactly as before, and the project has a CAD tool setting.
+- `model.rs`: `CadToolKind`, `cad_tool`/`freecad_cli`/`freecad_app`, `MODEL_FILES` and `Revision::model_file()`.
+- New `src/core/cad.rs`: the trait, the `SolidCraft` impl, and `for_import`/`for_model`.
+- Route `step_import`, `build.rs` (previews, replace, protected names), the workspace preview/open paths, `edm preview` and the GUI "Open in …" through the trait. `store_iteration` accepts any model file.
+- Settings: GUI combo and fields, `edm settings --cad-tool --freecad-cli --freecad-app`, and inheritance in `build_project`.
+- Tests: config round-trip/default, `for_model` by extension, and all existing tests unchanged.
 
-### ✓ Step 5: Move to Build, category UI removal and documentation
-Tagged tool/rig parts can be moved into Build, the category UI is gone, and `VIBE.md` describes the new layout.
-- `build::move_to_build`:
-  - Copies the latest revision files, name and description (noting "moved from <number> <rev>") into a new Build item.
-  - Then `delete_part` in Design.
-  - Refused for parts used in assemblies, checked-out, external or with released manufacturing data.
-- GUI: **Move to Build** in the Design Edit group, with confirmation. Remove the category field, column, filter and `Action::SetCategory`.
-- CLI: `edm move-to-build <project> <number>`.
-- Tests: success and each refusal.
-- Update `VIBE.md`: ribbon Project/Design/Make/Build/View, Files tab layout, docs and build disk layout, PrusaSlicer default, CLI table.
+### Step 5: FreeCAD backend for importing, previewing and opening single bodies
+With `cad_tool = freecad`, STEP import creates `model.FCStd`, `model.3mf`, `iso.png` and `model.step` parts that open in FreeCAD and work in workspace and Build.
+- New `src/core/freecad.rs`:
+  - Default commands.
+  - Python import and 3MF scripts.
+  - Flatpak `--filesystem` handling.
+  - The preview timeout.
+  - PNG via `render_iso_png`.
+  - `open` via `spawn_detached`.
+- `import_nodes`: leaf-only import with a warning when the tool has no assemblies. The GUI import dialog shows the FreeCAD note.
+- Workspace:
+  - Check-out and check-in handle `<stem>.FCStd` (no link parsing, previews made again).
+  - Assembly creation and adding FreeCAD parts to an assembly are refused.
+- Tests with a fake FreeCADCmd: single body, assembly → leaves + warning, check-out/in, missing program, timeout. Then a manual real-FreeCAD run on `rut.step`.
+- Update `VIBE.md` (CAD tool, FreeCAD limits, `model.step` and AP label, renderer, Build Structure view).

@@ -4,6 +4,7 @@
 
 use std::{
     collections::BTreeMap,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -17,6 +18,9 @@ use super::{
     stepfile::{StepFile, StepStructure, is_identity},
     workspace::slug,
 };
+
+/// The name of the original STEP geometry stored with an imported part.
+pub const STEP_MODEL: &str = "model.step";
 
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
@@ -125,6 +129,9 @@ fn import_nodes(
         } else {
             format!("{} (imported from {source_name})", node.description)
         };
+        // A part's own STEP geometry, kept with it as `model.step` (with the original header,
+        // so the schema / application protocol stays visible).
+        let mut part_step = None;
         let kind = if node.is_assembly() {
             let mut commands = Vec::new();
             let mut inserted: BTreeMap<usize, usize> = BTreeMap::new();
@@ -163,9 +170,11 @@ fn import_nodes(
                 .with_context(|| format!("building assembly {} with solidcraft-cli", node.name))?;
             PartKind::Assembly
         } else {
-            let part_step = staging.join(format!("{stem}.step"));
-            file.write_part(node.definition, &part_step)?;
-            let path = part_step
+            let step_dir = staging.join(&stem);
+            fs::create_dir_all(&step_dir)?;
+            let step_path = step_dir.join(STEP_MODEL);
+            file.write_part(node.definition, &step_path)?;
+            let path = step_path
                 .to_str()
                 .context("import folder path is not UTF-8")?;
             let commands = vec![
@@ -174,10 +183,12 @@ fn import_nodes(
             ];
             run_script(cli, staging, &json!({ "commands": commands }), &model)
                 .with_context(|| format!("importing the geometry of {} with solidcraft-cli", node.name))?;
+            part_step = Some(step_path);
             PartKind::Part
         };
         ensure!(model.is_file(), "solidcraft-cli did not write {}", model.display());
-        let part = project.create_part(&node.name, kind.clone(), &stem, &description, &[model.clone()])?;
+        let files: Vec<PathBuf> = std::iter::once(model.clone()).chain(part_step).collect();
+        let part = project.create_part(&node.name, kind.clone(), &stem, &description, &files)?;
         ensure!(
             part.number == number,
             "project numbering changed while importing"
@@ -346,6 +357,15 @@ if "--save" in args:
         let model = revision.files.iter().find(|file| file.name == "model.sc").unwrap();
         assert_eq!(model.sha256, Project::hash_file(&top_model)?, "hash follows the link rewrite");
         assert!(revision.files.iter().any(|file| file.name == "iso.png"));
+        // Parts keep their own STEP geometry with the original header; assemblies have none.
+        assert!(!revision.files.iter().any(|file| file.name == STEP_MODEL));
+        let bolt = project.revision("TEL-0001", "A.1")?;
+        let step_file = bolt.files.iter().find(|file| file.name == STEP_MODEL).expect("model.step stored");
+        let stored = project.revision_dir("TEL-0001", "A.1").join(STEP_MODEL);
+        assert_eq!(step_file.sha256, Project::hash_file(&stored)?);
+        let schema = crate::core::stepfile::step_schema(&stored).expect("schema in the header");
+        assert_eq!(schema.protocol, Some("AP214"));
+        assert_eq!(StepFile::read(&stored)?.structure(true)?.part_count(), 1);
         Ok(())
     }
 

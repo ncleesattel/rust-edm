@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::mpsc,
 };
@@ -9,14 +9,15 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use rust_edm::core::{
     BomEntry, DocCategory, MfgRevision, OrderItem, ParentUpdate, Part, PartKind, Project,
-    ProjectConfig, ProjectDocument, ReleaseItem, ReleaseOutcome, Revision, RevisionState,
+    ProjectConfig, ProjectDocument, ReleaseItem, ReleaseOutcome, Revision, RevisionFile,
+    RevisionState,
     addenda, build, docs, external,
     manufacturing as mfg, slicer,
     history::local_time,
     release::{self, SignatureCheck, VerifyReport},
     solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
     step_import::{ImportOptions, ImportReport, import_step, read_structure},
-    stepfile::StepStructure,
+    stepfile::{StepStructure, step_schema},
     workspace::{
         add_to_workspace, baselines, checkin_report, checkout, default_view_dir, delete_part,
         is_workspace, new_assembly, open_read_only_view, read_manifest, release_configurations,
@@ -176,6 +177,8 @@ struct PartListView<'a> {
     rows: BTreeMap<&'a str, &'a PartRow>,
     selected: Option<&'a str>,
     workspace_parts: &'a BTreeSet<String>,
+    /// Rows of the Build area: Build actions in the menu, no release or workspace actions.
+    build: bool,
 }
 
 /// Which ribbon actions apply to the current selection.
@@ -460,6 +463,8 @@ pub struct EdmApp {
     workspace_parts: BTreeSet<String>,
     /// Show the part list in number order instead of as a product structure.
     flat_list: bool,
+    /// The same for the Build list.
+    build_flat_list: bool,
     configuration: String,
     /// The configuration `parts` was read with; a different `configuration` triggers a reload.
     shown_configuration: String,
@@ -546,6 +551,7 @@ impl EdmApp {
             workspace: None,
             workspace_parts: BTreeSet::new(),
             flat_list: false,
+            build_flat_list: false,
             configuration: "latest".to_owned(),
             shown_configuration: "latest".to_owned(),
             baselines: Vec::new(),
@@ -2259,6 +2265,7 @@ impl EdmApp {
                 .collect(),
             selected: self.selected.as_deref(),
             workspace_parts: &self.workspace_parts,
+            build: false,
         };
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if self.flat_list {
@@ -2416,7 +2423,7 @@ impl EdmApp {
                     egui::ScrollArea::vertical().id_salt("engineering-files").auto_shrink(false).show(ui, |ui| {
                         egui::Grid::new("files").num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
                             for file in &revision.files {
-                                ui.label(&file.name);
+                                file_name_label(ui, &revision_dir, file);
                                 ui.label(
                                     egui::RichText::new(format!("SHA-256 {}", &file.sha256[..file.sha256.len().min(12)]))
                                         .monospace()
@@ -2782,6 +2789,12 @@ impl EdmApp {
         ui.horizontal(|ui| {
             ui.add(Icon::Build.image(20.0));
             ui.heading("Build");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut self.build_flat_list, true, "List")
+                    .on_hover_text("All Build items in number order");
+                ui.selectable_value(&mut self.build_flat_list, false, "Structure")
+                    .on_hover_text("Build assemblies with their sub-assemblies and parts");
+            });
         });
         ui.label(egui::RichText::new("Fixtures, protective plates, holding devices").small().weak());
         ui.separator();
@@ -2797,23 +2810,21 @@ impl EdmApp {
             return;
         }
         let mut clicked = None;
+        let view = PartListView {
+            rows: self.build_rows.iter().map(|row| (row.part.number.as_str(), row)).collect(),
+            selected: self.build_selected.as_deref(),
+            workspace_parts: &self.workspace_parts,
+            build: true,
+        };
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for row in &self.build_rows {
-                ui.horizontal(|ui| {
-                    let icon = match row.part.kind {
-                        PartKind::Part => Icon::Part,
-                        PartKind::Assembly => Icon::Assembly,
-                    };
-                    ui.add(icon.image(16.0));
-                    let selected = self.build_selected.as_ref() == Some(&row.part.number);
-                    if ui
-                        .selectable_label(selected, format!("{}  {}", row.part.number, row.part.name))
-                        .on_hover_text(&row.part.description)
-                        .clicked()
-                    {
-                        clicked = Some(row.part.number.clone());
-                    }
-                });
+            if self.build_flat_list {
+                for row in &self.build_rows {
+                    ui.horizontal(|ui| part_row(ui, row, None, &view, &mut clicked, actions));
+                }
+            } else {
+                for node in &part_tree(&self.build_rows) {
+                    tree_node(ui, egui::Id::new("build-tree"), node, &view, &mut clicked, actions);
+                }
             }
         });
         if let Some(number) = clicked {
@@ -2853,7 +2864,7 @@ impl EdmApp {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     egui::Grid::new("build-files").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
                         for file in &revision.files {
-                            ui.label(&file.name);
+                            file_name_label(ui, &directory, file);
                             ui.label(
                                 egui::RichText::new(format!("SHA-256 {}", &file.sha256[..file.sha256.len().min(12)]))
                                     .monospace()
@@ -5435,6 +5446,46 @@ fn bom_csv(lines: &[BomLine]) -> String {
     csv
 }
 
+/// The name of a revision file; STEP files also show their schema (AP203, AP214, AP242, …).
+fn file_name_label(ui: &mut egui::Ui, directory: &Path, file: &RevisionFile) {
+    match step_label(&directory.join(&file.name), &file.sha256) {
+        Some((short, long)) => {
+            ui.horizontal(|ui| {
+                ui.label(&file.name);
+                ui.label(egui::RichText::new(short).small().weak())
+                    .on_hover_text(format!("{long}; the original STEP geometry of the body"));
+            });
+        }
+        None => {
+            ui.label(&file.name);
+        }
+    }
+}
+
+/// `(protocol, full label)` of a `.step`/`.stp` file, read once per content (SHA-256).
+fn step_label(path: &Path, sha256: &str) -> Option<(String, String)> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "step" | "stp") {
+        return None;
+    }
+    thread_local! {
+        static LABELS: std::cell::RefCell<HashMap<String, Option<(String, String)>>> = Default::default();
+    }
+    let key = if sha256.is_empty() { path.display().to_string() } else { sha256.to_owned() };
+    LABELS.with(|labels| {
+        labels
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                step_schema(path).map(|schema| {
+                    let short = schema.protocol.map_or_else(|| "STEP".to_owned(), |protocol| format!("STEP {protocol}"));
+                    (short, schema.label())
+                })
+            })
+            .clone()
+    })
+}
+
 /// A structure entry: collapsible when it has children, indented like one when it has none.
 fn tree_node(
     ui: &mut egui::Ui,
@@ -5532,10 +5583,17 @@ fn part_row(
     }
     if response.double_clicked() {
         *clicked = Some(row.part.number.clone());
-        actions.push(Action::OpenInSolidCraft);
+        actions.push(if view.build { Action::BuildOpenInSolidCraft } else { Action::OpenInSolidCraft });
     }
     response.context_menu(|ui| {
         let own = !row.part.is_external();
+        let build_items = [
+            (Icon::OpenSolidCraft, "Open in SolidCraft", Action::BuildOpenInSolidCraft, true),
+            (Icon::AddFiles, "Add or replace files…", Action::BuildAddFiles, true),
+            (Icon::Refresh, "Regenerate previews", Action::BuildPreviews, true),
+            (Icon::OpenFolder, "Open folder", Action::BuildOpenFolder, true),
+            (Icon::Delete, "Delete…", Action::BuildDelete, true),
+        ];
         let items = [
             (Icon::OpenSolidCraft, "Open in SolidCraft", Action::OpenInSolidCraft, true),
             (Icon::SwitchRelease, "Switch release…", Action::SwitchRelease, !own),
@@ -5548,6 +5606,7 @@ fn part_row(
             (Icon::RemoveFromWorkspace, "Remove from workspace", Action::RemoveFromWorkspace, view.workspace_parts.contains(&row.part.number)),
             (Icon::Delete, "Delete…", Action::Delete, true),
         ];
+        let items: Vec<_> = if view.build { build_items.into() } else { items.into() };
         for (icon, label, action, enabled) in items {
             if ui
                 .add_enabled(enabled, egui::Button::image_and_text(icon.image(16.0), label))

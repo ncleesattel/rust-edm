@@ -964,6 +964,65 @@ impl StepFile {
     }
 }
 
+/// The schema a STEP file names in its header (`FILE_SCHEMA`), with the application protocol
+/// it belongs to when known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepSchema {
+    /// The schema name, e.g. `AUTOMOTIVE_DESIGN` (without an `{ 1 0 10303 … }` object id).
+    pub schema: String,
+    /// The application protocol, e.g. `AP214`; `None` for schemas not known here.
+    pub protocol: Option<&'static str>,
+}
+
+impl StepSchema {
+    /// The protocol for a schema name (case and an `{ 1 0 10303 … }` object id are ignored).
+    pub fn from_name(schema: &str) -> Self {
+        let schema = schema.trim().split(['{', ' ']).next().unwrap_or_default().trim();
+        let name = schema.to_ascii_uppercase();
+        let protocol = match name.as_str() {
+            "CONFIG_CONTROL_DESIGN" => Some("AP203"),
+            "CONFIG_CONTROL_3D_DESIGN" => Some("AP203e2"),
+            "AUTOMOTIVE_DESIGN" | "AUTOMOTIVE_DESIGN_CC2" => Some("AP214"),
+            "STRUCTURAL_ANALYSIS_DESIGN" => Some("AP209"),
+            name if name.starts_with("AP203") => Some("AP203e2"),
+            name if name.starts_with("AP209") => Some("AP209"),
+            name if name.starts_with("AP214") => Some("AP214"),
+            name if name.starts_with("AP242") => Some("AP242"),
+            _ => None,
+        };
+        Self { schema: schema.to_owned(), protocol }
+    }
+
+    /// A short label for lists, e.g. `STEP AP214 (AUTOMOTIVE_DESIGN)`.
+    pub fn label(&self) -> String {
+        match self.protocol {
+            Some(protocol) => format!("STEP {protocol} ({})", self.schema),
+            None => format!("STEP ({})", self.schema),
+        }
+    }
+}
+
+/// Reads the `FILE_SCHEMA` from the header of a STEP file. `None` when the file can't be read
+/// or has no such header (only the first 256 KiB are read).
+pub fn step_schema(path: impl AsRef<Path>) -> Option<StepSchema> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path.as_ref()).ok()?.take(256 * 1024).read_to_end(&mut bytes).ok()?;
+    let text: String = bytes.iter().map(|byte| *byte as char).collect();
+    schema_from_header(&text)
+}
+
+fn schema_from_header(text: &str) -> Option<StepSchema> {
+    let upper = text.to_ascii_uppercase();
+    let header_end = upper.find("ENDSEC").unwrap_or(upper.len());
+    let start = upper[..header_end].find("FILE_SCHEMA")?;
+    let rest = &text[start..header_end];
+    let open = rest.find('\'')?;
+    let close = rest[open + 1..].find('\'')?;
+    let schema = &rest[open + 1..open + 1 + close];
+    (!schema.trim().is_empty()).then(|| StepSchema::from_name(schema))
+}
+
 /// Entities that are pulled into an extracted part because they refer to something in it.
 fn anchor_kind(entity: &Entity) -> Option<&'static str> {
     if entity.records.len() != 1 {
@@ -1850,6 +1909,31 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(parts, [("Pin", 2), ("Bracket", 1), ("Bracket(Spiegeln)", 1)]);
         assert_eq!(file.structure(false)?.part_count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn the_schema_in_the_header_names_the_application_protocol() -> Result<()> {
+        let header = |schema: &str| {
+            format!("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_SCHEMA(({schema}));\nENDSEC;\nDATA;\n#1=PRODUCT('FILE_SCHEMA','x',$,());\nENDSEC;\n")
+        };
+        let protocol = |schema: &str| schema_from_header(&header(schema)).and_then(|s| s.protocol);
+        assert_eq!(protocol("'CONFIG_CONTROL_DESIGN'"), Some("AP203"));
+        assert_eq!(protocol("'config_control_design'"), Some("AP203"));
+        assert_eq!(protocol("'AUTOMOTIVE_DESIGN { 1 0 10303 214 3 1 1 }'"), Some("AP214"));
+        let ap242 = schema_from_header(&header("'AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'"))
+            .expect("schema");
+        assert_eq!(ap242.protocol, Some("AP242"));
+        assert_eq!(ap242.label(), "STEP AP242 (AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF)");
+        assert_eq!(protocol("'SOMETHING_ELSE'"), None);
+        assert_eq!(schema_from_header(&header("'SOMETHING_ELSE'")).expect("schema").label(), "STEP (SOMETHING_ELSE)");
+        assert_eq!(schema_from_header(&header("''")), None);
+        assert_eq!(schema_from_header("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nFILE_SCHEMA(('X'));"), None);
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("t.step");
+        fs::write(&path, sample_step())?;
+        assert_eq!(step_schema(&path).and_then(|s| s.protocol), Some("AP214"));
+        assert_eq!(step_schema(temp.path().join("missing.step")), None);
         Ok(())
     }
 

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="220" viewBox="0 0 1200 220">
+  <title>Rust EDM</title>
+  <rect width="1200" height="220" fill="#f4f7f6"/>
+  <rect width="1200" height="6" fill="#006858"/>
+  <g transform="translate(78,118)">
+    <polygon points="0,-22 34,-5 0,12 -34,-5" fill="#9ad9cc"/>
+    <polygon points="0,12 34,-5 34,30 0,47" fill="#0b7564"/>
+    <polygon points="0,12 -34,-5 -34,30 0,47" fill="#084e44"/>
+  </g>
+  <g transform="translate(146,118)">
+    <polygon points="0,-22 34,-5 0,12 -34,-5" fill="#9ad9cc"/>
+    <polygon points="0,12 34,-5 34,30 0,47" fill="#0b7564"/>
+    <polygon points="0,12 -34,-5 -34,30 0,47" fill="#084e44"/>
+  </g>
+  <g transform="translate(112,70)">
+    <polygon points="0,-22 34,-5 0,12 -34,-5" fill="#b7e6dc"/>
+    <polygon points="0,12 34,-5 34,30 0,47" fill="#12806d"/>
+    <polygon points="0,12 -34,-5 -34,30 0,47" fill="#0a5c50"/>
+  </g>
+  <text x="250" y="92" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="46" font-weight="700" fill="#102824">Rust EDM</text>
+  <text x="250" y="132" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="22" fill="#006858">Engineering data for SolidCraft designs</text>
+  <text x="250" y="170" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="16" fill="#3e524c">A project is a folder of parts, revisions and documents.</text>
+</svg>

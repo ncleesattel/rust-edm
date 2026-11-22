@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="430" viewBox="0 0 1120 430">
+  <title>Check out, edit, check in</title>
+  <rect width="1120" height="430" fill="#f4f7f6"/>
+  <text x="36" y="40" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="22" font-weight="700" fill="#102824">Check out, edit, check in</text>
+
+  <rect x="36" y="64" width="300" height="214" rx="12" fill="#ffffff" stroke="#d5e3de"/>
+  <rect x="52" y="80" width="86" height="20" rx="10" fill="#e5f3ef"/>
+  <text x="95" y="94" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="11" font-weight="700" fill="#006858">PROJECT</text>
+  <text x="52" y="124" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#102824">Revision folder</text>
+  <text x="52" y="156" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="13" fill="#102824">TEL-0001/A.1/model.sc</text>
+  <text x="52" y="180" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">rev.toml stores a SHA-256</text>
+  <text x="52" y="200" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">of every file in the revision.</text>
+  <text x="52" y="228" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">lock.toml names the workspace</text>
+  <text x="52" y="248" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">that has the part checked out.</text>
+
+  <line x1="336" y1="156" x2="400" y2="156" stroke="#006858" stroke-width="2"/>
+  <polygon points="400,150 412,156 400,162" fill="#006858"/>
+  <text x="374" y="144" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#006858">Check out</text>
+
+  <rect x="412" y="64" width="300" height="214" rx="12" fill="#ffffff" stroke="#d5e3de"/>
+  <rect x="428" y="80" width="102" height="20" rx="10" fill="#e5f3ef"/>
+  <text x="479" y="94" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="11" font-weight="700" fill="#006858">WORKSPACE</text>
+  <text x="428" y="124" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#102824">Flat folder</text>
+  <text x="428" y="156" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="12" fill="#102824">TEL-0001_tube.sc</text>
+  <text x="428" y="176" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="12" fill="#102824">TEL-0008_telescope_assembly.sc</text>
+  <text x="428" y="206" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">Links inside the models point</text>
+  <text x="428" y="226" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">at these flat names, so</text>
+  <text x="428" y="246" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">SolidCraft can open the tree.</text>
+
+  <line x1="712" y1="156" x2="776" y2="156" stroke="#006858" stroke-width="2"/>
+  <polygon points="776,150 788,156 776,162" fill="#006858"/>
+  <text x="750" y="144" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#006858">Open</text>
+
+  <rect x="788" y="64" width="296" height="214" rx="12" fill="#ffffff" stroke="#d5e3de"/>
+  <rect x="804" y="80" width="108" height="20" rx="10" fill="#e5f3ef"/>
+  <text x="858" y="94" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="11" font-weight="700" fill="#006858">SOLIDCRAFT</text>
+  <text x="804" y="124" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#102824">Edit the copy</text>
+  <text x="804" y="156" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">The workspace file is the</text>
+  <text x="804" y="176" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">one you change.</text>
+  <text x="804" y="206" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">A read-only view is a</text>
+  <text x="804" y="226" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">separate copy. It cannot</text>
+  <text x="804" y="246" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">be checked in.</text>
+
+  <rect x="36" y="302" width="1048" height="100" rx="12" fill="#ffffff" stroke="#d5e3de"/>
+  <text x="56" y="332" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="15" font-weight="700" fill="#006858">Check in</text>
+  <text x="56" y="358" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="14" fill="#102824">Each file is compared with the hash stored at check-out. A changed part is stored as the next iteration, A.1 then A.2.</text>
+  <text x="56" y="380" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="14" fill="#102824">Assemblies that still point at the old revision get a new revision too, so the tree stays consistent. Released revisions are left untouched.</text>
+</svg>
