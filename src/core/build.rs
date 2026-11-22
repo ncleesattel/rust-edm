@@ -58,6 +58,7 @@ pub fn build_project(project: &Project) -> Result<Project> {
     build.config.prusaslicer = parent.prusaslicer.clone();
     build.config.freecad_cli = parent.freecad_cli.clone();
     build.config.freecad_fallback = parent.freecad_fallback;
+    build.config.import_jobs = parent.import_jobs;
     build.config.user = parent.user.clone();
     build.config.gpg_key = parent.gpg_key.clone();
     Ok(build)

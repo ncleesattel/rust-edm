@@ -358,6 +358,8 @@ struct SettingsDialog {
     /// FreeCAD makes `model.3mf` when SolidCraft's export fails; its command line tool.
     freecad_fallback: bool,
     freecad_cli: String,
+    /// Parts the STEP import makes at the same time; 0 is automatic.
+    import_jobs: usize,
     /// `(fingerprint, user id)` of the secret keys gpg knows, or why they couldn't be listed.
     keys: Result<Vec<(String, String)>, String>,
     error: Option<String>,
@@ -1613,6 +1615,7 @@ impl EdmApp {
                     prusaslicer_found: slicer::detect_prusaslicer(),
                     freecad_fallback: project.config.freecad_fallback,
                     freecad_cli: project.config.freecad_cli.clone(),
+                    import_jobs: project.config.import_jobs,
                     keys: release::secret_keys().map_err(|error| format!("{error:#}")),
                     error: None,
                 });
@@ -3405,6 +3408,20 @@ impl EdmApp {
                         });
                     });
                     ui.end_row();
+                    ui.label("STEP import jobs");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut dialog.import_jobs).range(0..=64))
+                            .on_hover_text("Parts imported at the same time, each with its own SolidCraft / FreeCAD run; 1 imports them one after another. The EDM_IMPORT_JOBS environment variable overrides this.");
+                        let automatic = std::thread::available_parallelism()
+                            .map_or(1, |cores| cores.get())
+                            .min(rust_edm::core::step_import::MAX_AUTO_JOBS);
+                        ui.label(egui::RichText::new(if dialog.import_jobs == 0 {
+                            format!("automatic: {automatic} (CPU cores, at most {})", rust_edm::core::step_import::MAX_AUTO_JOBS)
+                        } else {
+                            "0 = automatic".to_owned()
+                        }).small().weak());
+                    });
+                    ui.end_row();
                 });
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("With a key, every release signs its release manifest; gpg asks for your passphrase in its usual window. Without a key the release form is unsigned.").small());
@@ -3437,6 +3454,7 @@ impl EdmApp {
         config.prusaslicer = dialog.prusaslicer.trim().to_owned();
         config.freecad_fallback = dialog.freecad_fallback;
         config.freecad_cli = dialog.freecad_cli.trim().to_owned();
+        config.import_jobs = dialog.import_jobs;
         config.solidcraft_app = dialog.solidcraft_app.trim().to_owned();
         config.solidcraft_cli = match dialog.solidcraft_cli.trim() {
             "" => ProjectConfig::default().solidcraft_cli,
@@ -4790,14 +4808,15 @@ impl EdmApp {
                 }
                 ui.separator();
                 if running {
-                    let (index, count, name) = &dialog.progress;
-                    let fraction = if *count == 0 { 0.0 } else { *index as f32 / *count as f32 };
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .show_percentage()
-                            .text(format!("{} of {count}: {name}", index + 1)),
-                    );
-                    ui.label("SolidCraft imports each part and builds each assembly; this can take a few minutes.");
+                    let (done, count, running) = &dialog.progress;
+                    let fraction = if *count == 0 { 0.0 } else { *done as f32 / *count as f32 };
+                    let text = if running.is_empty() {
+                        format!("{done} of {count} done")
+                    } else {
+                        format!("{done} of {count} done; now: {running}")
+                    };
+                    ui.add(egui::ProgressBar::new(fraction).show_percentage().text(text));
+                    ui.label("SolidCraft imports several parts at the same time, then builds the assemblies level by level; this can take a few minutes.");
                 } else {
                     let ready = dialog.structure.is_ok() && self.project.is_some();
                     if ui

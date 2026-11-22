@@ -24,6 +24,10 @@ pub struct ProjectConfig {
     /// When SolidCraft's 3MF export fails or times out, let FreeCAD mesh the imported STEP body.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub freecad_fallback: bool,
+    /// Parts the STEP import makes at the same time (SolidCraft / FreeCAD runs side by side);
+    /// 0 picks the number of CPU cores (at most 6). `EDM_IMPORT_JOBS` overrides it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub import_jobs: usize,
     /// A Build area (`build/` of a project, see `core::build`): fixtures and holding devices
     /// without release, revisions, manufacturing data or workspace check-out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -43,6 +47,7 @@ impl Default for ProjectConfig {
             prusaslicer: String::new(),
             freecad_cli: String::new(),
             freecad_fallback: true,
+            import_jobs: 0,
             build: false,
         }
     }
@@ -54,6 +59,10 @@ fn default_true() -> bool {
 
 fn is_true(value: &bool) -> bool {
     *value
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 fn default_solidcraft_cli() -> String {

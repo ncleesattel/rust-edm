@@ -148,6 +148,10 @@ enum Command {
         /// times out (default true)
         #[arg(long)]
         freecad_fallback: Option<bool>,
+        /// Parts the STEP import makes at the same time; 0 means the number of CPU cores (at
+        /// most 6), 1 one after another. EDM_IMPORT_JOBS overrides it
+        #[arg(long)]
+        import_jobs: Option<usize>,
     },
     /// List the GPG secret keys that can sign release manifests
     GpgKeys,
@@ -503,6 +507,15 @@ enum Command {
     },
 }
 
+/// Prints the STEP import's progress: parts done and the parts being made now.
+fn print_import_progress(done: usize, count: usize, running: &str) {
+    if running.is_empty() {
+        println!("[{done}/{count}] done");
+    } else {
+        println!("[{done}/{count}] {running}");
+    }
+}
+
 fn print_release_record(record: &std::result::Result<release::ReleaseRecord, String>) {
     match record {
         Ok(record) => {
@@ -571,9 +584,7 @@ fn run_build(action: BuildCommand) -> Result<()> {
                 );
             }
             let build = open(&project)?;
-            let report = import_step(&build, &step, &options, |index, count, name| {
-                println!("[{}/{count}] {name}", index + 1);
-            })?;
+            let report = import_step(&build, &step, &options, print_import_progress)?;
             for warning in &report.warnings {
                 eprintln!("warning: {warning}");
             }
@@ -638,6 +649,7 @@ fn run() -> Result<()> {
             solidcraft_cli,
             freecad_cli,
             freecad_fallback,
+            import_jobs,
         } => {
             let mut project = Project::open(project)?;
             let mut config = project.config.clone();
@@ -648,7 +660,11 @@ fn run() -> Result<()> {
                 || solidcraft_app.is_some()
                 || solidcraft_cli.is_some()
                 || freecad_cli.is_some()
-                || freecad_fallback.is_some();
+                || freecad_fallback.is_some()
+                || import_jobs.is_some();
+            if let Some(jobs) = import_jobs {
+                config.import_jobs = jobs;
+            }
             if let Some(command) = freecad_cli {
                 config.freecad_cli = command.trim().to_owned();
             }
@@ -719,6 +735,11 @@ fn run() -> Result<()> {
                 } else {
                     config.freecad_cli.clone()
                 }
+            );
+            println!(
+                "import_jobs {}{}",
+                rust_edm::core::step_import::import_jobs(config),
+                if config.import_jobs == 0 { " (automatic: CPU cores, at most 6)" } else { "" }
             );
         }
         Command::Doc { action } => match action {
@@ -869,9 +890,10 @@ fn run() -> Result<()> {
             );
             if !dry_run {
                 let project = Project::open(project)?;
-                let report = import_step(&project, &step, &options, |index, count, name| {
-                    println!("[{}/{count}] {name}", index + 1);
-                })?;
+                let report = import_step(&project, &step, &options, print_import_progress)?;
+                for warning in &report.warnings {
+                    eprintln!("warning: {warning}");
+                }
                 for part in &report.created {
                     println!("Created {} {}", part.number, part.name);
                 }

@@ -164,6 +164,33 @@ impl Project {
         description: &str,
         sources: &[PathBuf],
     ) -> Result<Part> {
+        self.create_part_with(name, kind, file_stem, description, sources, None)
+    }
+
+    /// [`Project::create_part`] with previews made beforehand (e.g. by the STEP import, in
+    /// parallel): `previews` are (file, stored name) pairs such as `model.3mf` and `iso.png`;
+    /// files that do not exist are left out. No previews are generated.
+    pub fn create_part_with_previews(
+        &self,
+        name: &str,
+        kind: PartKind,
+        file_stem: &str,
+        description: &str,
+        sources: &[PathBuf],
+        previews: &[(PathBuf, &str)],
+    ) -> Result<Part> {
+        self.create_part_with(name, kind, file_stem, description, sources, Some(previews))
+    }
+
+    fn create_part_with(
+        &self,
+        name: &str,
+        kind: PartKind,
+        file_stem: &str,
+        description: &str,
+        sources: &[PathBuf],
+        previews: Option<&[(PathBuf, &str)]>,
+    ) -> Result<Part> {
         ensure!(
             sources.iter().any(|source| source
                 .extension()
@@ -186,8 +213,25 @@ impl Project {
             .and_then(|source| super::scfile::read_sc_resolved(source, &parts).ok())
             .map(|document| document.bom)
             .unwrap_or_default();
-        if model_source.is_some() {
-            self.generate_revision_previews(&rev_dir, &mut files);
+        match previews {
+            Some(previews) => {
+                for (source, stored) in previews {
+                    if !source.is_file() {
+                        continue;
+                    }
+                    let target = rev_dir.join(stored);
+                    fs::copy(source, &target)
+                        .with_context(|| format!("copying {}", source.display()))?;
+                    files.retain(|file| file.name != *stored);
+                    files.push(RevisionFile {
+                        name: (*stored).to_owned(),
+                        sha256: Self::hash_file(&target)?,
+                    });
+                }
+                files.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+            None if model_source.is_some() => self.generate_revision_previews(&rev_dir, &mut files),
+            None => {}
         }
         let revision = Revision {
             id: "A.1".to_owned(),
@@ -1434,6 +1478,11 @@ impl Project {
     }
 
     pub fn next_part_number(&self) -> Result<String> {
+        Ok(self.next_part_numbers(1)?.remove(0))
+    }
+
+    /// The next `count` free part numbers, in order (what `count` new parts in a row get).
+    pub fn next_part_numbers(&self, count: usize) -> Result<Vec<String>> {
         let head = self.number_head();
         let mut max_number = 0u64;
         let numbers = self
@@ -1448,11 +1497,15 @@ impl Project {
                 }
             }
         }
-        Ok(format!(
-            "{head}{:0width$}",
-            max_number + 1,
-            width = self.config.number_digits
-        ))
+        Ok((1..=count as u64)
+            .map(|offset| {
+                format!(
+                    "{head}{:0width$}",
+                    max_number + offset,
+                    width = self.config.number_digits
+                )
+            })
+            .collect())
     }
 
     fn check_number(&self, number: &str) -> Result<()> {
