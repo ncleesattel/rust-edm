@@ -375,6 +375,7 @@ struct StepImportDialog {
     /// Import into the Build area instead of the project's parts.
     build: bool,
     merge_identical: bool,
+    split_bodies: bool,
     structure: Result<StepStructure, String>,
     /// Import only this node of `structure` and what is below it; `None` imports the whole file.
     root: Option<usize>,
@@ -389,6 +390,7 @@ impl StepImportDialog {
             path,
             build,
             merge_identical: true,
+            split_bodies: true,
             structure: Err(String::new()),
             root: None,
             running: None,
@@ -402,6 +404,7 @@ impl StepImportDialog {
     fn read(&mut self) {
         let options = ImportOptions {
             merge_identical: self.merge_identical,
+            split_bodies: self.split_bodies,
             root: None,
         };
         // Node indices change with merging, so a chosen sub-assembly is chosen again by name.
@@ -4699,6 +4702,13 @@ impl EdmApp {
                     {
                         reread = true;
                     }
+                    if ui
+                        .checkbox(&mut dialog.split_bodies, "Split multi-body parts into separate parts")
+                        .on_hover_text("A part with several solid bodies (as Fusion writes a design with several bodies) becomes a sub-assembly with one part per body, named after the body")
+                        .changed()
+                    {
+                        reread = true;
+                    }
                 });
                 ui.separator();
                 match &dialog.structure {
@@ -4818,6 +4828,7 @@ impl EdmApp {
                 let path = dialog.path.clone();
                 let options = ImportOptions {
                     merge_identical: dialog.merge_identical,
+                    split_bodies: dialog.split_bodies,
                     root: dialog.root,
                 };
                 let repaint = context.clone();

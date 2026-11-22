@@ -66,6 +66,9 @@ enum BuildCommand {
         step: PathBuf,
         #[arg(long)]
         no_merge: bool,
+        /// Keep a part with several solid bodies as one part (default: one part per body)
+        #[arg(long)]
+        no_split: bool,
         /// Import only this product (sub-assembly or part) and what is below it
         #[arg(long)]
         subassembly: Option<String>,
@@ -449,6 +452,10 @@ enum Command {
         /// Keep products that are identical copies (Name, Name_1, ...) as separate parts
         #[arg(long)]
         no_merge: bool,
+        /// Keep a part with several solid bodies as one part instead of a sub-assembly with one
+        /// part per body
+        #[arg(long)]
+        no_split: bool,
         /// Only show the structure that would be imported
         #[arg(long)]
         dry_run: bool,
@@ -549,9 +556,10 @@ fn run_build(action: BuildCommand) -> Result<()> {
             let part = build.create_part(&name, kind, &stem, &description, &files)?;
             println!("Created Build item {} {}", part.number, part.name);
         }
-        BuildCommand::Import { project, step, no_merge, subassembly } => {
+        BuildCommand::Import { project, step, no_merge, no_split, subassembly } => {
             let mut options = ImportOptions {
                 merge_identical: !no_merge,
+                split_bodies: !no_split,
                 root: None,
             };
             if let Some(name) = &subassembly {
@@ -829,11 +837,13 @@ fn run() -> Result<()> {
             project,
             step,
             no_merge,
+            no_split,
             dry_run,
             subassembly,
         } => {
             let mut options = ImportOptions {
                 merge_identical: !no_merge,
+                split_bodies: !no_split,
                 root: None,
             };
             let mut structure = read_structure(&step, &options)?;

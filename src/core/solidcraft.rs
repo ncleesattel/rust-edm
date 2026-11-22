@@ -97,7 +97,17 @@ fn previews_within(
             path_arg(&model_3mf)?,
         ],
         timeout,
-    );
+    )
+    .and_then(|stderr| {
+        let skipped = skipped_bodies(&stderr);
+        ensure!(
+            skipped.is_empty(),
+            "SolidCraft left {} out of the 3MF: {}",
+            if skipped.len() == 1 { "a body" } else { "bodies" },
+            skipped.join("; ")
+        );
+        Ok(())
+    });
     let Err(error) = mesh else {
         return Ok(None);
     };
@@ -136,10 +146,25 @@ fn previews_within(
 /// Runs the SolidCraft CLI for a preview, stopping it when it takes longer than the preview
 /// timeout.
 pub fn run(cli: &Path, arguments: &[&str]) -> Result<()> {
-    run_within(cli, arguments, preview_timeout())
+    run_within(cli, arguments, preview_timeout()).map(|_| ())
 }
 
-fn run_within(cli: &Path, arguments: &[&str], timeout: Duration) -> Result<()> {
+/// The bodies SolidCraft's mesh export reports as skipped (`<file>: warning: <body>: skipped:
+/// meshing failed (...)`): it still succeeds, but they are missing from the mesh.
+fn skipped_bodies(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter(|line| line.contains(": skipped:"))
+        .map(|line| {
+            let line = line.split_once("warning:").map_or(line, |(_, rest)| rest).trim();
+            let short: String = line.chars().take(200).collect();
+            if short.len() < line.len() { format!("{short}…") } else { short }
+        })
+        .collect()
+}
+
+/// Runs the SolidCraft CLI with a time limit; returns its error output (warnings).
+fn run_within(cli: &Path, arguments: &[&str], timeout: Duration) -> Result<String> {
     let mut command = Command::new(cli);
     command.args(arguments);
     run_command_within(
@@ -151,14 +176,15 @@ fn run_within(cli: &Path, arguments: &[&str], timeout: Duration) -> Result<()> {
     )
 }
 
-/// Runs `command` (stdout discarded, stderr kept for the error), stopping it after `timeout`.
+/// Runs `command` (stdout discarded, stderr kept for the error and returned on success),
+/// stopping it after `timeout`.
 pub(crate) fn run_command_within(
     mut command: Command,
     starting: &str,
     tool: &str,
     step: &str,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<String> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -190,7 +216,7 @@ pub(crate) fn run_command_within(
     };
     let stderr = reader.join().unwrap_or_default();
     ensure!(status.success(), "{tool} failed: {}", stderr.trim());
-    Ok(())
+    Ok(stderr)
 }
 
 pub fn run_script(
@@ -552,6 +578,41 @@ mod tests {
             .expect("the fallback is reported");
         assert!(problem.contains("FreeCAD made it"), "{problem}");
         assert!(iso_png.is_file());
+        assert!(crate::core::freecad::made_by_freecad(&model_3mf));
+        Ok(())
+    }
+
+    #[test]
+    fn a_body_left_out_of_the_3mf_counts_as_a_failed_export() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cli = temp.path().join("solidcraft-cli");
+        // `run` succeeds but reports a body it could not mesh, like SolidCraft 0.45.
+        fs::write(
+            &cli,
+            "#!/bin/sh\nif [ \"$1\" = snapshot ]; then echo png > \"$5\"; exit 0; fi\n\
+             echo mesh > \"$5\"\n\
+             echo \"$5: warning: Körper14: skipped: meshing failed (edge 31: more than 20000 nodes)\" >&2\n\
+             echo \"$5: warning: Körper17: face 0: smallest angle 0.98°\" >&2\nexit 0\n",
+        )?;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755))?;
+        let model = temp.path().join("model.sc");
+        fs::write(
+            &model,
+            crate::core::freecad::tests::sc_with(
+                r#"[{"type":"import","step_blob":"blobs/a.step"}]"#,
+                &[("blobs/a.step", "ISO-10303-21;")],
+            ),
+        )?;
+        let (model_3mf, iso_png) = (temp.path().join("model.3mf"), temp.path().join("iso.png"));
+        let problem = previews_within(&cli, &model, &model_3mf, &iso_png, Duration::from_secs(20), None)?
+            .expect("the missing body is reported");
+        assert!(problem.contains("left a body out") && problem.contains("Körper14"), "{problem}");
+        assert!(!problem.contains("Körper17"), "{problem}");
+        assert!(!model_3mf.exists(), "an incomplete model.3mf is removed");
+        let freecad = crate::core::freecad::tests::write_fake_freecad(temp.path(), "FreeCAD")?;
+        let problem = previews_within(&cli, &model, &model_3mf, &iso_png, Duration::from_secs(20), freecad.to_str())?
+            .expect("the fallback is reported");
+        assert!(problem.contains("FreeCAD made it"), "{problem}");
         assert!(crate::core::freecad::made_by_freecad(&model_3mf));
         Ok(())
     }

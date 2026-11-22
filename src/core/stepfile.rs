@@ -136,6 +136,9 @@ pub struct StepNode {
     pub children: Vec<StepChild>,
     /// The node stands for the solids an assembly has of its own, next to its components.
     pub own_bodies: bool,
+    /// The node is this one solid of a multi-body product (`definition`), split off by
+    /// [`StepFile::structure_with`]; it sits at the origin of that product.
+    pub body: Option<u64>,
 }
 
 impl StepNode {
@@ -367,6 +370,13 @@ impl StepFile {
     /// same solid geometry or the same components in the same places (as some CAD systems write
     /// each copy of a component) become one node.
     pub fn structure(&self, merge_identical: bool) -> Result<StepStructure> {
+        self.structure_with(merge_identical, false)
+    }
+
+    /// [`StepFile::structure`]; with `split_bodies`, a product whose shape holds several solids
+    /// (as Fusion writes a design with several bodies) becomes an assembly with one part per
+    /// solid, named after the solid and placed at the origin.
+    pub fn structure_with(&self, merge_identical: bool, split_bodies: bool) -> Result<StepStructure> {
         let mut warnings = Vec::new();
         let unit = self.length_unit_mm();
         // PRODUCT_DEFINITION → (PRODUCT id, PRODUCT name)
@@ -498,6 +508,7 @@ impl StepFile {
             representation: &representation,
             children: &children,
             merge_identical,
+            split_bodies,
             keys: HashMap::new(),
             node_of_key: HashMap::new(),
             nodes: Vec::new(),
@@ -634,6 +645,38 @@ impl StepFile {
             index += 1;
         }
         found
+    }
+
+    /// The solids (B-reps) a representation and those linked to it hold, in file order.
+    pub fn solids(&self, representation: u64) -> Vec<u64> {
+        let mut solids = Vec::new();
+        for id in self.linked_representations(representation) {
+            let Some(items) = self
+                .entity(id)
+                .and_then(|representation| representation.records.first())
+                .and_then(|(_, values)| values.get(1))
+            else {
+                continue;
+            };
+            let mut refs = Vec::new();
+            items.collect_refs(&mut refs);
+            for item in refs {
+                if self.entity(item).is_some_and(is_solid) && !solids.contains(&item) {
+                    solids.push(item);
+                }
+            }
+        }
+        solids
+    }
+
+    /// The name a solid has in the file (e.g. Fusion's `Körper14`).
+    fn solid_name(&self, solid: u64) -> String {
+        self.entity(solid)
+            .and_then(|entity| entity.records.first())
+            .and_then(|(_, values)| values.first())
+            .and_then(Value::as_str)
+            .map(|name| name.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default()
     }
 
     /// Whether a representation (with those linked to it) holds anything but placements.
@@ -874,6 +917,29 @@ impl StepFile {
     /// A complete STEP file with only the given product definition: its product, shape and
     /// solids, and the colours of those solids.
     pub fn extract_part(&self, definition: u64) -> Result<String> {
+        self.extract(definition, None)
+    }
+
+    /// [`StepFile::extract_part`] with only the one solid `body` of the product: the other
+    /// solids are left out of the representations that list them.
+    pub fn extract_body(&self, definition: u64, body: u64) -> Result<String> {
+        ensure!(
+            self.entity(body).is_some_and(is_solid),
+            "#{body} is not a solid"
+        );
+        self.extract(definition, Some(body))
+    }
+
+    fn extract(&self, definition: u64, body: Option<u64>) -> Result<String> {
+        let excluded: BTreeSet<u64> = match body {
+            Some(body) => self
+                .entities
+                .iter()
+                .filter(|(id, entity)| **id != body && is_solid(entity))
+                .map(|(id, _)| *id)
+                .collect(),
+            None => BTreeSet::new(),
+        };
         ensure!(
             self.entity(definition)
                 .is_some_and(|entity| entity.is_simple("PRODUCT_DEFINITION")),
@@ -890,13 +956,18 @@ impl StepFile {
         let mut included = BTreeSet::new();
         let mut stack = vec![definition];
         while let Some(id) = stack.pop() {
-            if !included.insert(id) {
+            if excluded.contains(&id) || !included.insert(id) {
                 continue;
             }
             let Some(entity) = self.entity(id) else {
                 continue;
             };
-            stack.extend(entity.refs.iter().filter(|reference| !included.contains(*reference)));
+            stack.extend(
+                entity
+                    .refs
+                    .iter()
+                    .filter(|reference| !included.contains(*reference) && !excluded.contains(*reference)),
+            );
             for user in users.get(&id).into_iter().flatten() {
                 if included.contains(user) {
                     continue;
@@ -944,7 +1015,11 @@ impl StepFile {
         output.push_str("DATA;\n");
         for id in &included {
             if let Some(entity) = self.entity(*id) {
-                let _ = writeln!(output, "#{id}={};", entity.text);
+                if entity.refs.iter().any(|reference| excluded.contains(reference)) {
+                    let _ = writeln!(output, "#{id}={};", drop_refs(&entity.text, &excluded));
+                } else {
+                    let _ = writeln!(output, "#{id}={};", entity.text);
+                }
             }
         }
         if let Some(presentation) = presentation {
@@ -957,11 +1032,72 @@ impl StepFile {
 
     /// Writes [`StepFile::extract_part`] to a file, as 8-bit text like the original.
     pub fn write_part(&self, definition: u64, path: impl AsRef<Path>) -> Result<()> {
-        let text = self.extract_part(definition)?;
-        let bytes: Vec<u8> = text.chars().map(|character| character as u32 as u8).collect();
-        fs::write(path.as_ref(), bytes)
-            .with_context(|| format!("writing {}", path.as_ref().display()))
+        write_latin1(&self.extract_part(definition)?, path.as_ref())
     }
+
+    /// Writes the geometry of a node of [`StepFile::structure_with`]: its product, or its one
+    /// solid when it was split off a multi-body product.
+    pub fn write_node(&self, node: &StepNode, path: impl AsRef<Path>) -> Result<()> {
+        let text = match node.body {
+            Some(body) => self.extract_body(node.definition, body)?,
+            None => self.extract_part(node.definition)?,
+        };
+        write_latin1(&text, path.as_ref())
+    }
+}
+
+/// Writes STEP text as 8-bit text like the original.
+fn write_latin1(text: &str, path: &Path) -> Result<()> {
+    let bytes: Vec<u8> = text.chars().map(|character| character as u32 as u8).collect();
+    fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Solid representation items: one body each.
+fn is_solid(entity: &Entity) -> bool {
+    matches!(
+        entity.kind(),
+        "MANIFOLD_SOLID_BREP" | "BREP_WITH_VOIDS" | "FACETED_BREP"
+    )
+}
+
+/// `text` without the references to `excluded` (and the comma that separated each), outside
+/// of strings.
+fn drop_refs(text: &str, excluded: &BTreeSet<u64>) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    let mut quoted = false;
+    while let Some(character) = characters.next() {
+        if character == '\'' {
+            quoted = !quoted;
+        }
+        if quoted || character != '#' {
+            output.push(character);
+            continue;
+        }
+        let mut digits = String::new();
+        while let Some(digit) = characters.peek().copied().filter(char::is_ascii_digit) {
+            digits.push(digit);
+            characters.next();
+        }
+        if !digits.parse().is_ok_and(|id: u64| excluded.contains(&id)) {
+            output.push('#');
+            output.push_str(&digits);
+            continue;
+        }
+        while characters.peek().is_some_and(|c| c.is_whitespace()) {
+            characters.next();
+        }
+        if characters.peek() == Some(&',') {
+            characters.next();
+        } else {
+            let kept = output.trim_end().len();
+            output.truncate(kept);
+            if output.ends_with(',') {
+                output.pop();
+            }
+        }
+    }
+    output
 }
 
 /// The schema a STEP file names in its header (`FILE_SCHEMA`), with the application protocol
@@ -1055,6 +1191,7 @@ struct Builder<'a> {
     representation: &'a HashMap<u64, u64>,
     children: &'a BTreeMap<u64, Vec<(u64, Matrix)>>,
     merge_identical: bool,
+    split_bodies: bool,
     /// definition → node (None when it has neither geometry nor components)
     keys: HashMap<u64, Option<usize>>,
     node_of_key: HashMap<String, usize>,
@@ -1100,7 +1237,15 @@ impl Builder<'_> {
                 children.push(StepChild { node, transform });
             }
         }
-        if !children.is_empty() && geometry {
+        let bodies = if geometry && self.split_bodies {
+            self.body_children(definition, &name)
+        } else {
+            Vec::new()
+        };
+        if !bodies.is_empty() {
+            // Each solid a part of its own, before the components (if it is an assembly too).
+            children.splice(0..0, bodies);
+        } else if !children.is_empty() && geometry {
             let bodies = self.add_node(
                 format!("{name} bodies"),
                 format!("Solids of {name} itself"),
@@ -1108,6 +1253,7 @@ impl Builder<'_> {
                 format!("bodies:{}", self.leaf_key(definition, &name)),
                 Vec::new(),
                 true,
+                None,
             );
             children.insert(
                 0,
@@ -1132,10 +1278,10 @@ impl Builder<'_> {
                 .collect();
             signature.sort();
             let key = format!("asm:{}:{}", match_name(&name), signature.join("|"));
-            Some(self.add_node(name, description, definition, key, children, false))
+            Some(self.add_node(name, description, definition, key, children, false, None))
         } else if geometry {
             let key = self.leaf_key(definition, &name);
-            Some(self.add_node(name, description, definition, key, Vec::new(), false))
+            Some(self.add_node(name, description, definition, key, Vec::new(), false, None))
         } else {
             self.warnings.push(format!(
                 "{name} has no solid geometry and no components; left out"
@@ -1145,6 +1291,40 @@ impl Builder<'_> {
         self.visiting.remove(&definition);
         self.keys.insert(definition, node);
         Ok(node)
+    }
+
+    /// One node per solid of a product with several solids; empty for a single solid.
+    fn body_children(&mut self, definition: u64, name: &str) -> Vec<StepChild> {
+        let Some(representation) = self.representation.get(&definition).copied() else {
+            return Vec::new();
+        };
+        let solids = self.file.solids(representation);
+        if solids.len() < 2 {
+            return Vec::new();
+        }
+        // Copies of the product share the product's key, so their bodies merge too.
+        let product_key = self.leaf_key(definition, name);
+        let mut children = Vec::new();
+        for (index, solid) in solids.into_iter().enumerate() {
+            let body_name = match self.file.solid_name(solid) {
+                body_name if body_name.is_empty() => format!("{name} body {}", index + 1),
+                body_name => body_name,
+            };
+            let node = self.add_node(
+                body_name,
+                format!("Body of {name}"),
+                definition,
+                format!("body:{index}:{product_key}"),
+                Vec::new(),
+                false,
+                Some(solid),
+            );
+            children.push(StepChild {
+                node,
+                transform: IDENTITY,
+            });
+        }
+        children
     }
 
     fn leaf_key(&self, definition: u64, name: &str) -> String {
@@ -1164,11 +1344,12 @@ impl Builder<'_> {
         key: String,
         children: Vec<StepChild>,
         own_bodies: bool,
+        body: Option<u64>,
     ) -> usize {
         let key = if self.merge_identical {
             key
         } else {
-            format!("{definition}:{own_bodies}")
+            format!("{definition}:{own_bodies}:{body:?}")
         };
         if let Some(&node) = self.node_of_key.get(&key) {
             let existing = &mut self.nodes[node];
@@ -1189,6 +1370,7 @@ impl Builder<'_> {
             copies: vec![definition],
             children,
             own_bodies,
+            body,
         });
         let node = self.nodes.len() - 1;
         self.node_of_key.insert(key, node);
@@ -1748,6 +1930,80 @@ pub(crate) mod tests {
             "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('t.step','',(''),(''),'','','');\n\
              FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{data}ENDSEC;\nEND-ISO-10303-21;\n"
         )
+    }
+
+    /// One product with two solids in one shape, as Fusion writes a multi-body design.
+    fn multi_body_step() -> String {
+        let data = "#1=APPLICATION_CONTEXT('automotive design');\n\
+             #3=PRODUCT_CONTEXT('part definition',#1,'mechanical');\n\
+             #4=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n\
+             #5=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+             #6=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) REPRESENTATION_CONTEXT('',''));\n\
+             #7=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #8=DIRECTION('',(0.,0.,1.));\n\
+             #9=DIRECTION('',(1.,0.,0.));\n\
+             #10=AXIS2_PLACEMENT_3D('',#7,#8,#9);\n\
+             #100=PRODUCT('Blendrohr','Blendrohr v18',$,(#3));\n\
+             #101=PRODUCT_DEFINITION_FORMATION('',$,#100);\n\
+             #102=PRODUCT_DEFINITION('design','',#101,#4);\n\
+             #103=PRODUCT_DEFINITION_SHAPE('',$,#102);\n\
+             #104=SHAPE_REPRESENTATION('',(#10),#6);\n\
+             #105=SHAPE_DEFINITION_REPRESENTATION(#103,#104);\n\
+             #110=CARTESIAN_POINT('',(1.,2.,3.));\n\
+             #111=VERTEX_POINT('',#110);\n\
+             #112=MANIFOLD_SOLID_BREP('K\\X\\F6rper14',#111);\n\
+             #120=CARTESIAN_POINT('',(7.,8.,9.));\n\
+             #121=VERTEX_POINT('',#120);\n\
+             #122=MANIFOLD_SOLID_BREP('K\\X\\F6rper17',#121);\n\
+             #130=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#112,#122,#10),#6);\n\
+             #131=SHAPE_REPRESENTATION_RELATIONSHIP('','',#104,#130);\n\
+             #132=STYLED_ITEM('',(),#112);\n\
+             #133=STYLED_ITEM('',(),#122);\n";
+        format!(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('b.step','',(''),(''),'','','');\n\
+             FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{data}ENDSEC;\nEND-ISO-10303-21;\n"
+        )
+    }
+
+    #[test]
+    fn splits_a_multi_body_part_into_one_part_per_body() -> Result<()> {
+        let file = StepFile::parse(&multi_body_step())?;
+        let whole = file.structure(true)?;
+        assert_eq!((whole.part_count(), whole.assembly_count()), (1, 0));
+        let split = file.structure_with(true, true)?;
+        assert_eq!((split.part_count(), split.assembly_count()), (2, 1));
+        let root = &split.nodes[split.roots[0]];
+        assert_eq!(root.name, "Blendrohr");
+        let bodies: Vec<&StepNode> = root.children.iter().map(|child| &split.nodes[child.node]).collect();
+        assert_eq!(
+            bodies.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(),
+            ["Körper14", "Körper17"]
+        );
+        assert!(root.children.iter().all(|child| is_identity(&child.transform)));
+        assert_eq!(bodies[0].body, Some(112));
+        // Only that one solid (and its colour) is in the part's STEP file.
+        let text = file.extract_body(bodies[0].definition, 112)?;
+        assert!(text.contains("#112=") && text.contains("#132="), "{text}");
+        assert!(!text.contains("#122=") && !text.contains("#133=") && !text.contains("#120="), "{text}");
+        assert!(text.contains("#130=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#112,#10),#6);"), "{text}");
+        let part = StepFile::parse(&text)?.structure_with(true, true)?;
+        assert_eq!((part.part_count(), part.assembly_count()), (1, 0));
+        // A single solid is not split.
+        let sample = StepFile::parse(&sample_step())?;
+        assert_eq!(
+            sample.structure_with(true, true)?.part_count(),
+            sample.structure(true)?.part_count()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_references_keeps_the_list_well_formed() {
+        let excluded = BTreeSet::from([2, 3]);
+        assert_eq!(drop_refs("X('',(#1,#2,#4),#6)", &excluded), "X('',(#1,#4),#6)");
+        assert_eq!(drop_refs("X('#2',(#1, #3),#6)", &excluded), "X('#2',(#1),#6)");
+        assert_eq!(drop_refs("X('',(#2,#3,#10),#6)", &excluded), "X('',(#10),#6)");
+        assert_eq!(drop_refs("X('',(#22),#6)", &excluded), "X('',(#22),#6)");
     }
 
     #[test]

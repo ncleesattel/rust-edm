@@ -26,6 +26,9 @@ pub const STEP_MODEL: &str = "model.step";
 pub struct ImportOptions {
     /// Merge products that are identical copies (`Wippe_Assy`, `Wippe_Assy_1`, …) into one part.
     pub merge_identical: bool,
+    /// A part with several solid bodies (as Fusion writes a multi-body design) becomes a
+    /// sub-assembly with one part per body.
+    pub split_bodies: bool,
     /// Import only this product (an index into [`StepStructure::nodes`], as read with the same
     /// `merge_identical`) and what is below it, e.g. one sub-assembly; `None` imports everything.
     pub root: Option<usize>,
@@ -35,6 +38,7 @@ impl Default for ImportOptions {
     fn default() -> Self {
         Self {
             merge_identical: true,
+            split_bodies: true,
             root: None,
         }
     }
@@ -52,7 +56,7 @@ pub struct ImportReport {
 /// Reads the structure of a STEP file without importing anything (the whole file; see
 /// [`selected_structure`] for the part `options.root` selects).
 pub fn read_structure(step: impl AsRef<Path>, options: &ImportOptions) -> Result<StepStructure> {
-    StepFile::read(step)?.structure(options.merge_identical)
+    StepFile::read(step)?.structure_with(options.merge_identical, options.split_bodies)
 }
 
 /// The part of `structure` an import with `options` creates: everything, or only the subtree of
@@ -75,7 +79,10 @@ pub fn import_step(
 ) -> Result<ImportReport> {
     let step = step.as_ref();
     let file = StepFile::read(step)?;
-    let structure = selected_structure(&file.structure(options.merge_identical)?, options)?;
+    let structure = selected_structure(
+        &file.structure_with(options.merge_identical, options.split_bodies)?,
+        options,
+    )?;
     let staging = tempfile::Builder::new()
         .prefix("rust-edm-step-import-")
         .tempdir()
@@ -173,7 +180,7 @@ fn import_nodes(
             let step_dir = staging.join(&stem);
             fs::create_dir_all(&step_dir)?;
             let step_path = step_dir.join(STEP_MODEL);
-            file.write_part(node.definition, &step_path)?;
+            file.write_node(node, &step_path)?;
             let path = step_path
                 .to_str()
                 .context("import folder path is not UTF-8")?;
