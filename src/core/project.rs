@@ -284,6 +284,20 @@ impl Project {
         Ok(())
     }
 
+    /// Whether this is a Build area (see `core::build`).
+    pub fn is_build(&self) -> bool {
+        self.config.build
+    }
+
+    /// Refuses release, revise, roll back, manufacturing data and check-out in a Build area.
+    pub(crate) fn ensure_not_build(&self) -> Result<()> {
+        ensure!(
+            !self.config.build,
+            "Build items have no release process; change their files in place instead"
+        );
+        Ok(())
+    }
+
     /// The name recorded in the history log and on release forms.
     pub fn user(&self) -> String {
         history::current_user(&self.config.user)
@@ -529,6 +543,7 @@ impl Project {
     }
 
     pub fn revise(&self, number: &str, comment: &str) -> Result<Revision> {
+        self.ensure_not_build()?;
         self.ensure_own(number)?;
         ensure!(
             !self.part_dir(number).join("lock.toml").exists(),
@@ -584,6 +599,7 @@ impl Project {
     /// in work it is that revision's next iteration (`E.3`). Revisions are never renumbered or
     /// changed, so the history stays complete.
     pub fn roll_back(&self, number: &str, source: &str, comment: &str) -> Result<Revision> {
+        self.ensure_not_build()?;
         self.ensure_own(number)?;
         ensure!(
             !self.part_dir(number).join("lock.toml").exists(),
@@ -829,6 +845,7 @@ impl Project {
     }
 
     fn check_releasable(&self, number: &str, revision_id: &str) -> Result<()> {
+        self.ensure_not_build()?;
         self.ensure_own(number)?;
         ensure!(
             !self.part_dir(number).join("lock.toml").exists(),
@@ -1362,7 +1379,7 @@ impl Project {
         Ok(refreshed)
     }
 
-    fn generate_revision_previews(&self, directory: &Path, files: &mut Vec<RevisionFile>) {
+    pub(crate) fn generate_revision_previews(&self, directory: &Path, files: &mut Vec<RevisionFile>) {
         let Some(model) = files
             .iter()
             .find(|file| file.name.to_ascii_lowercase().ends_with(".sc"))
@@ -1407,7 +1424,17 @@ impl Project {
         Ok(format!("{:x}", hasher.finalize()))
     }
 
+    /// What every part number starts with: `TEL-`, or `TEL-B` in a Build area.
+    pub fn number_head(&self) -> String {
+        if self.config.build {
+            format!("{}-B", self.config.number_prefix)
+        } else {
+            format!("{}-", self.config.number_prefix)
+        }
+    }
+
     pub fn next_part_number(&self) -> Result<String> {
+        let head = self.number_head();
         let mut max_number = 0u64;
         let numbers = self
             .list_parts()?
@@ -1415,16 +1442,14 @@ impl Project {
             .map(|part| part.number)
             .chain(self.deleted_numbers()?);
         for number in numbers {
-            if let Some(suffix) = number.strip_prefix(&format!("{}-", self.config.number_prefix))
-            {
+            if let Some(suffix) = number.strip_prefix(&head) {
                 if let Ok(value) = suffix.parse::<u64>() {
                     max_number = max_number.max(value);
                 }
             }
         }
         Ok(format!(
-            "{}-{:0width$}",
-            self.config.number_prefix,
+            "{head}{:0width$}",
             max_number + 1,
             width = self.config.number_digits
         ))

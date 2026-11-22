@@ -147,6 +147,7 @@ fn bring_into_workspace(
     configuration: &str,
     lock: bool,
 ) -> Result<WorkspaceManifest> {
+    project.ensure_not_build()?;
     let mut manifest = open_or_create_manifest(project, workspace, configuration)?;
     let first_new = manifest.entries.len();
     let result = checkout_part(

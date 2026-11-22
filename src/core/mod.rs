@@ -1,5 +1,7 @@
 pub mod addenda;
+pub mod build;
 pub mod demo;
+pub mod docs;
 pub mod external;
 pub mod history;
 pub mod manufacturing;
@@ -16,7 +18,8 @@ pub mod threemf;
 pub mod workspace;
 
 pub use model::{
-    Addendum, Baseline, BaselinePart, BomEntry, MfgRevision, OrderItem, Part, PartKind,
-    PartOrigin, ProjectConfig, Revision, RevisionFile, RevisionState,
+    Addendum, Baseline, BaselinePart, BomEntry, DocCategory, MfgRevision, OrderItem, Part,
+    PartKind, PartOrigin, ProjectConfig, ProjectDocument, ReplacedDocument, Revision,
+    RevisionFile, RevisionState,
 };
 pub use project::{ParentUpdate, Project, ReleaseItem, ReleaseOutcome};

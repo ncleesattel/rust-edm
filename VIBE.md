@@ -40,6 +40,8 @@ src/core/external.rs                # Parts from other projects: copy released t
 src/core/addenda.rs                 # Files added after a release (sidecar parts/<N>/addenda/<rev>/), verify info
 src/core/manufacturing.rs           # Manufacturing revisions (M1.1 …) with files and order items, release, mfg addenda
 src/core/slicer.rs                  # PrusaSlicer work folder: check out 3MF, open, check in 3MF/GCODE/STL
+src/core/docs.rs                    # Project documents (docs/<category>/ + docs.toml): add, replace (.replaced/), delete
+src/core/build.rs                   # Build area: nested no-release project in build/, replace/remove files, move_to_build
 src/core/demo.rs                    # Create telescope demo parts via solidcraft-cli scripts
 
 src/gui/mod.rs                      # Re-exports app, ribbon, viewer
@@ -71,8 +73,8 @@ All types are `serde`-serializable and stored as TOML.
 
 | Type | Purpose |
 |---|---|
-| `ProjectConfig` | Project name, part-number prefix (e.g. "TEL"), digit count (e.g. 4), `solidcraft_cli` path, `solidcraft_app` path, `user`, `gpg_key`, `prusaslicer` (command line; detected when empty) |
-| `Part` | `number` (e.g. "TEL-0001"), `name`, `kind` (Part/Assembly), `file_stem` (e.g. "TEL-0001_tube"), `description`, `category` (free tag, e.g. `tool`, `rig`; omitted when empty), `origin` (only for parts from another project) |
+| `ProjectConfig` | Project name, part-number prefix (e.g. "TEL"), digit count (e.g. 4), `solidcraft_cli` path, `solidcraft_app` path, `user`, `gpg_key`, `prusaslicer` (command line; `flatpak run com.prusa3d.PrusaSlicer` when empty), `build` (true only in a Build area; omitted when false) |
+| `Part` | `number` (e.g. "TEL-0001"), `name`, `kind` (Part/Assembly), `file_stem` (e.g. "TEL-0001_tube"), `description`, `category` (old free tag, e.g. `tool`, `rig`; still read, no longer shown in the GUI; omitted when empty), `origin` (only for parts from another project) |
 | `PartOrigin` | `project` (canonical source folder), `project_name`, `revision` (the release in use here), `imported` |
 | `PartKind` | `Part` or `Assembly` |
 | `Revision` | `id` (e.g. "A.1"), `state` (InWork/Released/Obsolete), `created` (RFC3339), `comment`, `files` (list of RevisionFile), `bom` (list of BomEntry) |
@@ -81,6 +83,8 @@ All types are `serde`-serializable and stored as TOML.
 | `Addendum` | `name`, `sha256`, `added` (RFC3339), `user`, `note` — a file added after the release |
 | `MfgRevision` | `id` (`M1.1`, `M1.2`, `M2.1`), `engineering` (the released engineering revision, e.g. `B.1`), `state`, `created`, `comment`, `files`, `order_items` |
 | `OrderItem` | `supplier`, `order_number`, `standard` (e.g. `DIN 912 M3x8`), `qty`, `url`, `note` |
+| `DocCategory` | `Specification`, `TechnicalDocuments`, `AnalysisReports` (folders `specification`, `technical-documents`, `analysis-reports`; parses folder name, title or `spec`/`tech`/`analysis`) |
+| `ProjectDocument` | `name`, `sha256`, `added`, `user`, `note`, `replaced` (list of `ReplacedDocument`: `stored_as`, `sha256`, `replaced`, `user`) |
 | `RevisionState` | `InWork`, `Released`, `Obsolete` |
 | `Baseline` | `name`, `created`, `parts` (list of BaselinePart) |
 | `BaselinePart` | `number`, `revision` |
@@ -123,11 +127,23 @@ All types are `serde`-serializable and stored as TOML.
         iso.png
   baselines/
     telescope-v1.toml               # Baseline: freezes part → revision mapping
+  docs/                             # Project documents (Project tab), no revisions or release
+    specification/
+      docs.toml                     # [[document]] name, sha256, added, user, note, replaced; [[event]] log
+      customer-spec.pdf
+      .replaced/customer-spec_20261121-101500.pdf   # Older version kept on replace
+    technical-documents/…
+    analysis-reports/…
+  build/                            # Build area (Build tab): a nested project, created on first use
+    edm-project.toml                # name "<name> Build", same prefix, build = true
+    parts/TEL-B0001/A.1/            # Fixtures, plates, holding devices; one in-work revision, edited in place
+    deleted/…                       # Deleted Build items
   deleted/
     TEL-0004_20261109-213000/       # Deleted parts are moved here, not destroyed
       part.toml
       A.1/
         ...
+    docs/specification/customer-spec_20261121-110000_pdf/   # A deleted document (+ .replaced/, document.toml)
 
 <workspace>/                        # Created by check-out
   .edm/
@@ -152,6 +168,7 @@ All types are `serde`-serializable and stored as TOML.
 - Released revisions have their files set to read-only on disk.
 - Deleted parts are moved to `deleted/`, not destroyed. Their part number is never reused. The `mfg/` and `addenda/` folders move with them; delete is refused while `mfg-lock.toml` exists.
 - `Project::revisions()` only reads subfolders with a `rev.toml`, so `mfg/` and `addenda/` are never taken for revisions.
+- `Project::list_parts()` only reads `parts/`, so `build/` and `docs/` never show up as parts; `deleted_numbers()` only counts `deleted/*/part.toml`, so `deleted/docs/` is ignored.
 
 ---
 
@@ -287,17 +304,35 @@ All types are `serde`-serializable and stored as TOML.
 - `verify_release` (and `verify_mfg_release`) list them in `VerifyReport::info` (with CHANGED/MISSING when the checksum differs), never in `problems`, so signed manifests stay valid.
 - GUI: Design tab **Add after release** (and **Add…** in the Files tab) opens `AddendumDialog` (files + note); the Files tab has an "Added after release" section with an orange ADDED AFTER RELEASE marker, date, user, note and Open. CLI: `addendum`, `show` lists them (`+ name added after release by …`).
 
-### 5.11 Category Tag (tools, rigs)
+### 5.11 Category Tag (old tools/rigs tag) and Move to Build
 
-`Part::category` is a free tag (suggestions `SUGGESTED_CATEGORIES` = tool, rig). `Project::set_category`; creators (CLI `new --category`, GUI New part dialog) call it right after `create_part`. GUI: category field on the Info tab (**Set**), `[tag]` after each row, a Category filter combo above the part list (a filter shows a flat list). CLI: `category`, `list --category` (case-insensitive, `Part::has_category`).
+`Part::category` is a free tag (`SUGGESTED_CATEGORIES` = tool, rig), kept for compatibility: `part.toml` files with `category = "tool"` still load, and the CLI still has `new --category`, `category` and `list --category` (case-insensitive, `Part::has_category`) to find old tags. The GUI no longer shows or edits it; tools and rigs now belong in the Build area (5.14).
+
+**Move to Build** (`build::move_to_build(project, number)`, GUI Design → Edit **Move to Build** with a confirmation window naming the old tag, CLI `move-to-build`): copies the latest revision's files (without `model.3mf`/`iso.png`, which are made again), name, kind and description (+ "(moved from TEL-0007 B.1)") into a new Build item, then `delete_part` (to `deleted/`, recoverable with its history). If the delete fails the new item is deleted again. `build::move_blockers` refuses parts from another project, checked-out parts (workspace or PrusaSlicer folder), parts with released manufacturing data, assemblies that use project parts, and everything `delete_blockers` reports (used by an assembly, in a baseline).
 
 ### 5.12 Manufacturing & Procurement (`manufacturing.rs`, `release.rs`, `slicer.rs`)
 
 - **Separate from engineering by workflow** (no roles): manufacturing revisions live in `parts/<N>/mfg/<id>/mfg.toml`, never inside signed engineering folders. External parts are refused (`ensure_own`).
 - **Ids** `M<major>.<iteration>`: `create_mfg(n, eng, comment)` needs a *Released* engineering revision and gives `M1.1` (or the next major when data exists). `add_mfg_files` / `remove_mfg_file` / `set_order_items` (`add_order_item`, `remove_order_item`) change the latest *in-work* revision in place. `revise_mfg(n, Some("B.1"), …)` after a manufacturing release gives `M2.1`, copying files and order items, optionally on a newer engineering release. `store_mfg_iteration` (slicer check-in) gives `M1.2`. All refuse while `mfg-lock.toml` exists.
 - **Release** `release_mfg(n, id)`: latest, in work, not locked, engineering still Released (an Obsolete one blocks). Files, `mfg.toml` and folder become read-only; `MfgReleased` is logged; then `release::write_mfg_release_record` writes `mfg-release-manifest.toml` (`MfgReleaseManifest`: files, order items, engineering revision and the SHA-256 of its `release-manifest.toml`), the `.asc` signature (same `sign_manifest`/gpg code as engineering) and `mfg-release-form.pdf` (amber title bar, ISO picture of the engineering revision, files, order items, mfg revisions, mfg history). Assemblies return `MfgReleaseOutcome::warnings` for parts below (`children_without_mfg_release`) that have no released manufacturing data — non-blocking, bought parts may need none. `verify_mfg_release` checks files, order items, extra files, signature; an engineering revision that is no longer released is an info warning. `add_mfg_addenda` for files after a manufacturing release.
-- **PrusaSlicer** (no API): `slicer::mfg_checkout(n, folder)` takes the in-work revision (starting `M1.1` on the latest engineering release, or revising after a release), copies its files, plus the engineering `model.3mf` as `<stem>_print.3mf` when it has no 3MF, writes `.edm/mfg-workspace.toml` with hashes and `parts/<N>/mfg-lock.toml`. A non-empty folder or a SolidCraft workspace is refused; the same folder again just returns its 3MF. `open_in_prusaslicer` resolves `ProjectConfig::prusaslicer`, else a `.desktop` entry matching prusaslicer/prusa-slicer (flatpak too), else `prusa-slicer`/`PrusaSlicer` on `PATH`, and starts it detached. `mfg_checkin(folder)` stores new or changed `.3mf/.gcode/.bgcode/.stl` files as the next iteration, skips unchanged ones (no change → nothing stored), hints when no G-code is in the folder, and releases the lock. If the data changed meanwhile it asks to check out again.
-- GUI: ribbon tab **Make** (New mfg revision, Add files, Order items | Open in PrusaSlicer, Check in, Work folder | Release, Revise, Verify, Mfg release form, Add after release) and detail tab **Manufacturing** (revision combo with state and engineering base, warnings for an obsolete engineering base and for assembly parts without manufacturing release, files with Open/Remove, addenda, an editable order item table saved with **Save order items**). Parts with manufacturing data show a small factory icon in the list. Settings has the PrusaSlicer path.
+- **PrusaSlicer** (no API): `slicer::mfg_checkout(n, folder)` takes the in-work revision (starting `M1.1` on the latest engineering release, or revising after a release), copies its files, plus the engineering `model.3mf` as `<stem>_print.3mf` when it has no 3MF, writes `.edm/mfg-workspace.toml` with hashes and `parts/<N>/mfg-lock.toml`. A non-empty folder or a SolidCraft workspace is refused; the same folder again just returns its 3MF. `open_in_prusaslicer` starts the PrusaSlicer command (next point) detached with the 3MF. `mfg_checkin(folder)` stores new or changed `.3mf/.gcode/.bgcode/.stl` files as the next iteration, skips unchanged ones (no change → nothing stored), hints when no G-code is in the folder, and releases the lock. If the data changed meanwhile it asks to check out again.
+- **PrusaSlicer command**: `slicer::resolve_prusaslicer(configured)` returns the configured command, else `DEFAULT_PRUSASLICER` = `flatpak run com.prusa3d.PrusaSlicer`; the file is added at the end. `open_in_prusaslicer` checks that the program (`flatpak`, or the configured path) exists and otherwise says "… not found; set the PrusaSlicer command in Settings". `detect_prusaslicer` (desktop entry incl. flatpak, or `prusa-slicer`/`PrusaSlicer` on `PATH`) only fills the Settings field via **Use found**.
+- GUI: ribbon tab **Make** (New mfg revision, Add files, Order items | Open in PrusaSlicer, Check in, Work folder | Release, Revise, Verify, Mfg release form, Add after release). The manufacturing data is shown in the lower part of the **Files** detail tab (below a draggable separator; `manufacturing_tab()`): revision combo with state and engineering base, warnings for an obsolete engineering base and for assembly parts without manufacturing release, files with Open/Remove and **Open folder** (e.g. to upload a `.bgcode`), addenda, an editable order item table saved with **Save order items**. Parts with manufacturing data show a small factory icon in the list. Settings has the PrusaSlicer command (hint: the flatpak default).
+
+### 5.13 Project Documents (`docs.rs`)
+
+- Specification, Technical Documents and Analysis Reports (`DocCategory`) are plain files in `docs/<category>/`, at project level, without revisions or release.
+- `add_documents(project, category, files, note)` copies files in and refuses names that are there already. `replace_document(…, name, file, note)` moves the old file to `.replaced/<stem>_<time>.<ext>`, copies the new one under the document's name and records it in `replaced`. `delete_document` moves the file, its older versions and a `document.toml` to `deleted/docs/<category>/<name>_<time>/`. `documents()` also lists files copied in by hand (note "added outside rust-edm", empty user).
+- Every action is appended to the `[[event]]` log in `docs.toml` (time, user, action added/replaced/deleted, name, sha256, note); `events()` reads it.
+- GUI: on the **Project** ribbon tab the left panel lists the three categories (with counts) instead of the parts, and the centre lists the documents of the chosen one (name, date, user, note, Open, Replace…, Delete; double-click opens). Ribbon group **Documents**: Add (files whose name exists are offered as replacements in `DocumentDialog`), Replace, Delete (confirmation), Open folder. CLI: `doc list|add|replace|delete`.
+
+### 5.14 Build Area (`build.rs`)
+
+- Special parts and assemblies needed for building (drilling fixtures, protective plates, holding devices) live in `build/`, a nested `Project` with `ProjectConfig::build = true`, created by `build::build_project(project)` on first use (`has_build`, `existing_build` never create it). Its name is `<name> Build`; it keeps the parent's prefix and `Project::number_head()` makes its numbers `TEL-B0001`. The tool settings (`solidcraft_cli`, `solidcraft_app`, `prusaslicer`, `user`, `gpg_key`) are taken from the parent each time it is opened, not stored.
+- **No release process**: `Project::ensure_not_build()` ("Build items have no release process") guards `check_releasable` (all release paths), `revise`, `roll_back`, `create_mfg`, `revise_mfg` and workspace check-out/add-to-workspace (`bring_into_workspace`).
+- Everything else is the normal project code: `create_part`, `import_step(&build, …)` (same dialog and options), previews, viewer, `delete_part` (to `build/deleted/`, numbers not reused).
+- Items keep their single in-work revision and are changed in place: `replace_files` (= `add_files`: same name overwrites, a `.sc` replaces `model.sc` and makes new previews), `remove_file` (not the model or previews), `regenerate_previews` (also re-hashes every file, e.g. after the model was saved in SolidCraft), `item_dir`.
+- GUI: ribbon tab **Build** (Create: New part, Import STEP | Edit: Add / replace files, Delete | Open: Open in SolidCraft (opens `model.sc` in place), Regenerate previews, Open folder). The left panel lists the Build items, the centre has Info, Files (Open, Remove per file, Add / replace files, Open folder) and Viewer. The View tab works on the item shown (`EdmApp::area` remembers the last tab before View). CLI: `build list|new|import|add|remove|delete|previews`.
 
 ## 6. SolidCraft Integration (`src/core/scfile.rs`, `src/core/solidcraft.rs`)
 
@@ -387,21 +422,22 @@ If `solidcraft-cli` is missing or fails, previews are skipped with a warning. Th
 ### 8.1 Structure
 
 `EdmApp` implements `eframe::App`. Layout:
-- **Top**: Ribbon toolbar (tabs: Project, Design, Make, View)
-- **Left**: Part list (tree or flat list, category filter)
-- **Right**: Detail tabs (Info, Files, History, BOM, Where used, Manufacturing, Viewer)
+- **Top**: Ribbon toolbar (tabs: Project, Design, Make, Build, View)
+- **Left**: depends on the tab (`EdmApp::shown_area`): document categories (Project), part list as tree or flat list (Design, Make), Build items (Build); View keeps the panels of the tab before it
+- **Right**: documents of the chosen category (Project); detail tabs Info, Files (engineering files on top, manufacturing below), History, BOM, Where used, Viewer (Design, Make); Info, Files, Viewer of the Build item (Build)
 
 ### 8.2 Ribbon
 
-Four tabs (`RibbonTab`), each with labelled groups of large icon buttons. They follow the product flow design -> make (-> build, reserved for assembly work later):
-- **Project**: New, Open, Refresh | Workspace (Set workspace, Configuration, Open folder, Status) | Check out / in (Check out, Add to workspace, Check in, Remove from workspace) | Save baseline | Settings, and the current workspace
-- **Design** (engineering): New part, New assembly, Import STEP, Add files, Add after release, Revise, Roll back, Release, Update parts, Other projects (Use from project, Switch release, Sync states), Delete, Open in SolidCraft
+Five tabs (`RibbonTab`), each with labelled groups of large icon buttons, following the flow project -> design -> make -> build:
+- **Project**: New, Open, Refresh | Documents (Add, Replace, Delete, Open folder; see 5.13) | Workspace (Set workspace, Configuration, Open folder, Status) | Check in | Save baseline | Settings, and the current workspace
+- **Design** (engineering): New part, New assembly, Import STEP | Add files, Add after release, Revise, Roll back, Release, Update parts, Move to Build | Workspace (Check out, Add to workspace, Remove from workspace; here because parts are only listed on Design/Make) | Other projects (Use from project, Switch release, Sync states) | Delete | Open in SolidCraft
 - **Make** (manufacturing & procuring): New mfg revision, Add files, Order items, Open in PrusaSlicer, Check in, Work folder, Release, Revise, Verify, Mfg release form, Add after release (see 5.12)
-- **View**: ISO image, Interactive 3D, Reset view, Export BOM (CSV)
+- **Build** (building aids, no release): New part, Import STEP | Add / replace files, Delete | Open in SolidCraft, Regenerate previews, Open folder (see 5.14)
+- **View**: ISO image, Interactive 3D, Reset view (on the Design/Make part or the Build item shown), Export BOM (CSV), Release form, Verify
 
 Buttons are enabled/disabled based on context (`Enabled` struct). Configuration selector (Latest, Latest released, Baseline) is on the Project tab.
 
-**Settings dialog** (`SettingsDialog`): your name, GPG key, SolidCraft app command (Choose…, **Use found** takes the desktop entry's `Exec`; empty = detect at each start, so a new SolidCraft version is picked up), SolidCraft CLI, PrusaSlicer.
+**Settings dialog** (`SettingsDialog`): your name, GPG key, SolidCraft app command (Choose…, **Use found** takes the desktop entry's `Exec`; empty = detect at each start, so a new SolidCraft version is picked up), SolidCraft CLI, PrusaSlicer command (empty = `flatpak run com.prusa3d.PrusaSlicer`; Choose…, **Use found** takes the detected desktop entry or PATH program).
 
 ### 8.3 Part List
 
@@ -415,7 +451,7 @@ Each row has an icon (part/assembly), number, name, revision, quantity, a green 
 
 - All tabs (Info, Files, History, BOM, Viewer PNG/3MF) show the configuration's revision; Info also names the latest revision when it differs.
 - **Info**: Part number, name, kind, description, revision, state, comment, created date.
-- **Files**: List of files in the shown revision with SHA-256 hashes. Open button for drawings/reports.
+- **Files**: top: the files of the shown revision with SHA-256 hashes (Open for drawings/reports, Open in SolidCraft for the model) and the files added after release; below a draggable separator (`TopBottomPanel::bottom("files-manufacturing")` inside the tab): the manufacturing data (5.12). Order items and the mfg check-in switch to this tab.
 - **History**: All revisions with state, comment, files, and BOM.
 - **BOM**: Indented multi-level parts list (`bom_lines()` in `app.rs`): sub-assemblies are expanded recursively from each assembly's revision in the chosen configuration, with level, quantity in the parent and total quantity. Cycles are listed but not expanded; unknown numbers are shown as "(not in project)". **Export CSV…** (also on the View ribbon) writes `bom_csv()`: `Level,Structure,Number,Name,Type,Revision,State,Qty,Total qty`, top assembly at level 0, `Structure` indented with `..` per level.
 - **Where used**: `where_used_report` across this and the known projects, indented by level, faded when only older revisions use it; cached in `EdmApp::where_used` until the next reload. Info shows "From project" / "Release in use" for external parts.
@@ -424,7 +460,9 @@ Each row has an icon (part/assembly), number, name, revision, quantity, a green 
 ### 8.5 Dialogs
 
 - **New project**: Name, location, folder name (suggested), prefix, digits, SolidCraft CLI path.
-- **New part**: Name, kind, file stem, description, file picker for `.sc` and optional files.
+- **New part**: Name, kind, file stem, description, file picker for `.sc` and optional files. From the Build tab it creates a Build item (`new_part_build`; the stem is made from number and name when empty).
+- **Import STEP**: `StepImportDialog::build` imports into the Build area instead (numbers `TEL-B…`).
+- **Move to Build**, **Delete Build item**, **Add/Replace document**, **Delete document**: confirmations with the blockers or what happens.
 - **New assembly**: Checkboxes for each part with quantity input.
 - **Release**: when the assembly has unreleased children, lists them (blocked ones in red) and offers "Release all".
 - **Delete/Remove confirmation**: Shows what will happen, warns about released revisions, explains blockers, has a discard-changes checkbox.
@@ -444,8 +482,8 @@ All commands take the project path as the first argument (except `status` which 
 | Command | Purpose |
 |---|---|
 | `init <project> --name --prefix --digits --solidcraft` | Create a new project |
-| `settings <project> [--name --user --gpg-key --prusaslicer --solidcraft-app --solidcraft-cli]` | Show or change project settings (empty value clears; empty app = detect) |
-| `new <project> <name> --kind --stem --description [--category] --files` | Create a new part/assembly |
+| `settings <project> [--name --user --gpg-key --prusaslicer --solidcraft-app --solidcraft-cli]` | Show or change project settings (empty value clears; empty app = detect; empty PrusaSlicer = flatpak default) |
+| `new <project> <name> --kind --stem --description [--category] --files` | Create a new part/assembly (`--category` only for old-style tags) |
 | `add <project> <number> <files...>` | Add files to the latest InWork revision |
 | `revise <project> <number> --comment` | Start a new major revision; assemblies above get new revisions too |
 | `roll-back <project> <number> <revision> [--comment] [--release]` | Copy an older revision into a new one (e.g. C.1 -> F.1); assemblies above follow |
@@ -453,7 +491,13 @@ All commands take the project path as the first argument (except `status` which 
 | `list <project> [--config latest/released/baseline:<name>/release:<number>:<rev>] [--category tool]` | List all parts with the configuration's revision (and category) |
 | `releases <project>` | List the releases of top-level assemblies usable as `release:` configurations |
 | `show <project> <number>` | Show part details, category, revisions, BOM, files added after release |
-| `category <project> <number> [value]` | Set the category tag (e.g. tool, rig); empty clears it |
+| `category <project> <number> [value]` | Set the old category tag (e.g. tool, rig); empty clears it |
+| `move-to-build <project> <number>` | Move a part into the Build area (new `TEL-B…` item, part moved to `deleted/`) |
+| `doc list\|add\|replace\|delete <project> <category> … [--note]` | Project documents: `add <files…>`, `replace <name> <file>`, `delete <name>`; category `specification`, `technical-documents`, `analysis-reports` (or `spec`, `tech`, `analysis`) |
+| `build list <project>` / `build new <project> <name> <files…> [--kind --description]` | Build items (the area is created with the first item) |
+| `build import <project> <file.step> [--no-merge] [--subassembly <name>]` | STEP import into the Build area |
+| `build add <project> <number> <files…>` / `build remove <project> <number> <file>` | Add or replace files of a Build item / remove one |
+| `build delete <project> <number>` / `build previews <project> <number>` | Delete a Build item (to `build/deleted/`) / make its previews again |
 | `addendum <project> <number> <revision> <files…> [--note]` | Add files to a released revision, marked "added after release" |
 | `mfg-new <project> <number> <engineering rev> [--comment]` | Start manufacturing data (M1.1) on a released engineering revision |
 | `mfg-add <project> <number> <files…>` / `mfg-remove <project> <number> <file>` | Files of the in-work manufacturing revision |
@@ -506,6 +550,8 @@ All commands take the project path as the first argument (except `status` which 
 - **Parent updates**: start from the *latest* revision of each assembly; a part used only by an older assembly revision triggers nothing. A checked-out assembly is skipped.
 - **Multi-user**: Not supported. Single lock file per part. Engineering and manufacturing are separated by workflow only, not by permissions.
 - **Manufacturing**: order numbers are data only (no supplier APIs); no automatic slicing via the PrusaSlicer CLI; one PrusaSlicer work folder per part at a time; parts from other projects have no manufacturing data here.
+- **Build area**: no versions, no manufacturing data, not usable in Design BOMs, baselines or release configurations; models are edited in place (use Regenerate previews after saving in SolidCraft). Move to Build refuses assemblies that use project parts.
+- **Project documents**: no versions or release; only the replaced copies in `.replaced/` and the log in `docs.toml`.
 - **External parts**: one release in use per part per project (two assemblies here can't use different releases of the same external part). Only released revisions can be used; changing them means changing the source project and switching release.
 - **Standard parts**: No separate library for bolts, nuts, etc. They are versioned like any other part.
 - **Git integration**: Optional and not implemented. The project folder could be a git repo with git-lfs, but the tool doesn't manage it.

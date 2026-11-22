@@ -8,11 +8,10 @@ use std::{
 use anyhow::{Context, Result};
 use eframe::egui;
 use rust_edm::core::{
-    BomEntry, MfgRevision, OrderItem, ParentUpdate, Part, PartKind, Project, ProjectConfig,
-    ReleaseItem, ReleaseOutcome, Revision, RevisionState,
-    addenda, external,
+    BomEntry, DocCategory, MfgRevision, OrderItem, ParentUpdate, Part, PartKind, Project,
+    ProjectConfig, ProjectDocument, ReleaseItem, ReleaseOutcome, Revision, RevisionState,
+    addenda, build, docs, external,
     manufacturing as mfg, slicer,
-    model::SUGGESTED_CATEGORIES,
     history::local_time,
     release::{self, SignatureCheck, VerifyReport},
     solidcraft::{detect_app, open_in_app, open_with_default, resolve_app},
@@ -21,7 +20,7 @@ use rust_edm::core::{
     workspace::{
         add_to_workspace, baselines, checkin_report, checkout, default_view_dir, delete_part,
         is_workspace, new_assembly, open_read_only_view, read_manifest, release_configurations,
-        remove_from_workspace, revision_letter, save_baseline, select_revision, status,
+        remove_from_workspace, revision_letter, save_baseline, select_revision, slug, status,
         ReleaseConfiguration,
     },
 };
@@ -38,7 +37,6 @@ enum Tab {
     History,
     Bom,
     WhereUsed,
-    Manufacturing,
     Viewer,
 }
 
@@ -50,6 +48,8 @@ enum RibbonTab {
     Design,
     /// Manufacturing & procuring.
     Make,
+    /// Fixtures, protective plates and holding devices (`build/`, no release).
+    Build,
     View,
 }
 
@@ -66,8 +66,8 @@ enum Action {
     AddFiles,
     /// Add files to the shown released revision, marked "added after release".
     AddAddendum,
-    /// Set the category tag of the selected part (empty clears it).
-    SetCategory(String),
+    /// Move the selected part into the Build area (asks first).
+    MoveToBuild,
     /// Start manufacturing data (or its next revision) on a released engineering revision.
     MfgNew,
     MfgAddFiles,
@@ -112,6 +112,20 @@ enum Action {
     SwitchRelease,
     /// Let copies from other projects follow the release states there.
     SyncExternal,
+    /// Add files to the chosen document category (existing names are offered for replacing).
+    AddDocuments,
+    ReplaceDocument(DocCategory, String),
+    DeleteDocument(DocCategory, String),
+    OpenDocsFolder,
+    /// Build area: create, import, change and remove items (no release).
+    BuildNewPart,
+    BuildImportStep,
+    BuildAddFiles,
+    BuildRemoveFile(String),
+    BuildDelete,
+    BuildOpenInSolidCraft,
+    BuildPreviews,
+    BuildOpenFolder,
 }
 
 #[derive(Clone)]
@@ -218,6 +232,26 @@ struct AddendumDialog {
     files: Vec<PathBuf>,
     note: String,
     error: Option<String>,
+}
+
+/// Adds project documents, or replaces one (`replace`): the files, a note, and which of them
+/// replace a document of the same name.
+struct DocumentDialog {
+    category: DocCategory,
+    files: Vec<PathBuf>,
+    /// Replace this document with the (single) file, whatever its name.
+    replace: Option<String>,
+    note: String,
+    error: Option<String>,
+}
+
+/// Confirms moving a part into the Build area.
+struct MoveToBuildDialog {
+    number: String,
+    title: String,
+    /// The part's old category tag (e.g. `tool`), shown as a hint.
+    category: String,
+    blockers: Vec<String>,
 }
 
 /// A part of another project offered by the "Use from project" window.
@@ -332,6 +366,8 @@ enum ImportMessage {
 /// The STEP import window: the structure found in the file, then the progress of the import.
 struct StepImportDialog {
     path: PathBuf,
+    /// Import into the Build area instead of the project's parts.
+    build: bool,
     merge_identical: bool,
     structure: Result<StepStructure, String>,
     /// Import only this node of `structure` and what is below it; `None` imports the whole file.
@@ -342,9 +378,10 @@ struct StepImportDialog {
 }
 
 impl StepImportDialog {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, build: bool) -> Self {
         let mut dialog = Self {
             path,
+            build,
             merge_identical: true,
             structure: Err(String::new()),
             root: None,
@@ -439,11 +476,6 @@ pub struct EdmApp {
     new_part_name: String,
     new_part_stem: String,
     new_part_description: String,
-    new_part_category: String,
-    /// Only parts with this category are listed; empty for all.
-    category_filter: String,
-    /// The category being edited on the Info tab: `(part number, text)`.
-    category_edit: (String, String),
     new_part_assembly: bool,
     new_part_files: Vec<PathBuf>,
     new_project_open: bool,
@@ -478,6 +510,26 @@ pub struct EdmApp {
     status_rows: Option<Vec<(String, bool)>>,
     settings: Option<SettingsDialog>,
     verify_report: Option<VerifyReport>,
+    /// The document category shown on the Project tab, its documents and the chosen one.
+    doc_category: DocCategory,
+    docs: Vec<ProjectDocument>,
+    doc_counts: BTreeMap<DocCategory, usize>,
+    doc_selected: Option<String>,
+    doc_dialog: Option<DocumentDialog>,
+    /// Asks before deleting a document.
+    doc_delete: Option<(DocCategory, String)>,
+    /// The area the panels show: the last ribbon tab other than View.
+    area: RibbonTab,
+    /// The Build area (`build/`), once it exists, its items and the chosen one.
+    build: Option<Project>,
+    build_rows: Vec<PartRow>,
+    build_selected: Option<String>,
+    build_tab: Tab,
+    /// Asks before deleting a Build item.
+    build_delete: Option<String>,
+    /// The New part dialog creates a Build item.
+    new_part_build: bool,
+    move_to_build: Option<MoveToBuildDialog>,
 }
 
 impl EdmApp {
@@ -508,9 +560,6 @@ impl EdmApp {
             new_part_name: String::new(),
             new_part_stem: String::new(),
             new_part_description: String::new(),
-            new_part_category: String::new(),
-            category_filter: String::new(),
-            category_edit: (String::new(), String::new()),
             new_part_assembly: false,
             new_part_files: Vec::new(),
             new_project_open: false,
@@ -542,6 +591,20 @@ impl EdmApp {
             status_rows: None,
             settings: None,
             verify_report: None,
+            doc_category: DocCategory::Specification,
+            docs: Vec::new(),
+            doc_counts: BTreeMap::new(),
+            doc_selected: None,
+            doc_dialog: None,
+            doc_delete: None,
+            area: RibbonTab::Project,
+            build: None,
+            build_rows: Vec::new(),
+            build_selected: None,
+            build_tab: Tab::Info,
+            build_delete: None,
+            new_part_build: false,
+            move_to_build: None,
         };
         if let Some(path) = app.project_path.clone() {
             app.load_project(path);
@@ -620,12 +683,104 @@ impl EdmApp {
         self.baselines = baselines(project).unwrap_or_default();
         self.releases = release_configurations(project).unwrap_or_default();
         self.reload_workspace_parts();
+        self.reload_docs();
+        self.reload_build();
         if !self
             .selected
             .as_ref()
             .is_some_and(|number| self.parts.iter().any(|row| &row.part.number == number))
         {
             self.selected = self.parts.first().map(|row| row.part.number.clone());
+        }
+    }
+
+    /// Re-reads the Build area (it is only opened here, never created).
+    fn reload_build(&mut self) {
+        self.build = None;
+        self.build_rows.clear();
+        let Some(project) = &self.project else {
+            return;
+        };
+        match build::existing_build(project) {
+            None => {}
+            Some(Ok(area)) => self.set_build(area),
+            Some(Err(error)) => self.message = format!("Could not open the Build area: {error:#}"),
+        }
+    }
+
+    fn set_build(&mut self, area: Project) {
+        self.build_rows = area
+            .list_parts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|part| {
+                let latest = area.latest_revision(&part.number).ok();
+                PartRow {
+                    lock: None,
+                    mfg: None,
+                    mfg_lock: None,
+                    shown: latest.clone(),
+                    bom: latest.as_ref().map(|revision| revision.bom.clone()).unwrap_or_default(),
+                    latest,
+                    part,
+                }
+            })
+            .collect();
+        self.build = Some(area);
+        if !self
+            .build_selected
+            .as_ref()
+            .is_some_and(|number| self.build_rows.iter().any(|row| &row.part.number == number))
+        {
+            self.build_selected = self.build_rows.first().map(|row| row.part.number.clone());
+        }
+    }
+
+    /// The Build area, created the first time it is needed.
+    fn build_area(&mut self) -> Result<Project> {
+        if let Some(area) = &self.build {
+            return Ok(area.clone());
+        }
+        let project = self.project.as_ref().context("open a project first")?;
+        let area = build::build_project(project)?;
+        self.set_build(area.clone());
+        Ok(area)
+    }
+
+    fn build_row(&self) -> Option<&PartRow> {
+        let number = self.build_selected.as_deref()?;
+        self.build_rows.iter().find(|row| row.part.number == number)
+    }
+
+    /// The tab whose panels are shown: View keeps those of the area before it.
+    fn shown_area(&self) -> RibbonTab {
+        if self.ribbon_tab == RibbonTab::View { self.area } else { self.ribbon_tab }
+    }
+
+    /// Re-reads the project documents (all category counts, the documents of the shown one).
+    fn reload_docs(&mut self) {
+        self.docs.clear();
+        self.doc_counts.clear();
+        let Some(project) = &self.project else {
+            return;
+        };
+        for category in DocCategory::ALL {
+            match docs::documents(project, category) {
+                Ok(documents) => {
+                    self.doc_counts.insert(category, documents.len());
+                    if category == self.doc_category {
+                        self.docs = documents;
+                    }
+                }
+                Err(error) => self.message = format!("Could not read the {}: {error:#}", category.title()),
+            }
+        }
+        if !self
+            .doc_selected
+            .as_ref()
+            .is_some_and(|name| self.docs.iter().any(|document| &document.name == name))
+        {
+            self.doc_selected = None;
         }
     }
 
@@ -775,10 +930,6 @@ impl EdmApp {
         Some((project, row.part.number.clone(), id))
     }
 
-    /// The suggested categories and every category used in the project, sorted.
-    fn categories(&self) -> Vec<String> {
-        suggested_categories(&self.parts)
-    }
 
     fn selected_row(&self) -> Option<&PartRow> {
         let number = self.selected.as_deref()?;
@@ -873,6 +1024,15 @@ impl EdmApp {
         self.reload_workspace_parts();
     }
 
+    /// Switches the shown area (Design/Make or Build) to its Viewer tab.
+    fn show_viewer(&mut self) {
+        if self.shown_area() == RibbonTab::Build {
+            self.build_tab = Tab::Viewer;
+        } else {
+            self.tab = Tab::Viewer;
+        }
+    }
+
     fn launch(&mut self, path: &Path) {
         let result = self
             .project
@@ -962,7 +1122,10 @@ impl EdmApp {
                 };
             }
             Action::SaveBaseline => self.baseline_name = Some(String::new()),
-            Action::NewPart => self.new_part_open = true,
+            Action::NewPart => {
+                self.new_part_build = false;
+                self.new_part_open = true;
+            }
             Action::NewAssembly => {
                 self.new_assembly_parts.clear();
                 if let Some(row) = self.selected_row() {
@@ -980,7 +1143,7 @@ impl EdmApp {
                     .add_filter("STEP", &["step", "stp", "STEP", "STP"])
                     .pick_file()
                 {
-                    self.step_import = Some(StepImportDialog::new(path));
+                    self.step_import = Some(StepImportDialog::new(path, false));
                 }
             }
             Action::AddFiles => {
@@ -1069,7 +1232,7 @@ impl EdmApp {
                 };
                 self.reload();
             }
-            Action::MfgOrderItems => self.tab = Tab::Manufacturing,
+            Action::MfgOrderItems => self.tab = Tab::Files,
             Action::MfgSaveOrders(items) => {
                 let (Some(project), Some(number)) = (&self.project, number) else {
                     return;
@@ -1106,7 +1269,7 @@ impl EdmApp {
                     Err(error) => format!("Could not open in PrusaSlicer: {error:#}"),
                 };
                 self.reload();
-                self.tab = Tab::Manufacturing;
+                self.tab = Tab::Files;
             }
             Action::MfgCheckIn => {
                 let (Some(project), Some(row)) = (&self.project, self.selected_row()) else {
@@ -1221,16 +1384,19 @@ impl EdmApp {
                     error: None,
                 });
             }
-            Action::SetCategory(category) => {
+            Action::MoveToBuild => {
                 let (Some(project), Some(number)) = (&self.project, number) else {
                     return;
                 };
-                self.message = match project.set_category(&number, &category) {
-                    Ok(part) if part.category.is_empty() => format!("{number} has no category now"),
-                    Ok(part) => format!("{number} is now in category {}", part.category),
-                    Err(error) => format!("Could not set the category: {error:#}"),
-                };
-                self.reload();
+                let blockers = build::move_blockers(project, &number)
+                    .unwrap_or_else(|error| vec![format!("the project could not be checked: {error:#}")]);
+                let part = project.part(&number).ok();
+                self.move_to_build = Some(MoveToBuildDialog {
+                    title: part.as_ref().map_or(number.clone(), |part| format!("{number} {}", part.name)),
+                    category: part.map(|part| part.category).unwrap_or_default(),
+                    number,
+                    blockers,
+                });
             }
             Action::UpdateParts => {
                 let (Some(project), Some(number)) = (&self.project, number) else {
@@ -1519,17 +1685,144 @@ impl EdmApp {
                     }
                 }
             }
+            Action::AddDocuments => {
+                if self.project.is_none() {
+                    return;
+                }
+                let category = self.doc_category;
+                if let Some(files) = rfd::FileDialog::new()
+                    .set_title(format!("Add to {}", category.title()))
+                    .pick_files()
+                {
+                    self.doc_dialog = Some(DocumentDialog {
+                        category,
+                        files,
+                        replace: None,
+                        note: String::new(),
+                        error: None,
+                    });
+                }
+            }
+            Action::ReplaceDocument(category, name) => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_title(format!("Replace {name} with"))
+                    .pick_file()
+                {
+                    self.doc_dialog = Some(DocumentDialog {
+                        category,
+                        files: vec![file],
+                        replace: Some(name),
+                        note: String::new(),
+                        error: None,
+                    });
+                }
+            }
+            Action::DeleteDocument(category, name) => self.doc_delete = Some((category, name)),
+            Action::BuildNewPart => {
+                self.new_part_build = true;
+                self.new_part_open = true;
+            }
+            Action::BuildImportStep => {
+                if self.step_import.as_ref().is_some_and(|dialog| dialog.running.is_some()) {
+                    return;
+                }
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import a STEP file into Build")
+                    .add_filter("STEP", &["step", "stp", "STEP", "STP"])
+                    .pick_file()
+                {
+                    self.step_import = Some(StepImportDialog::new(path, true));
+                }
+            }
+            Action::BuildAddFiles => {
+                let (Some(area), Some(number)) = (self.build.clone(), self.build_selected.clone()) else {
+                    return;
+                };
+                if let Some(files) = rfd::FileDialog::new()
+                    .set_title(format!("Add or replace files of {number} (a .sc replaces its model)"))
+                    .pick_files()
+                {
+                    self.message = match build::replace_files(&area, &number, &files) {
+                        Ok(revision) => format!("Updated {number}; it has {} file(s)", revision.files.len()),
+                        Err(error) => format!("Could not add the files: {error:#}"),
+                    };
+                    self.image_path = None;
+                    self.image = None;
+                    self.reload_build();
+                }
+            }
+            Action::BuildRemoveFile(name) => {
+                let (Some(area), Some(number)) = (self.build.clone(), self.build_selected.clone()) else {
+                    return;
+                };
+                self.message = match build::remove_file(&area, &number, &name) {
+                    Ok(_) => format!("Removed {name} from {number}"),
+                    Err(error) => format!("Could not remove {name}: {error:#}"),
+                };
+                self.reload_build();
+            }
+            Action::BuildDelete => self.build_delete = self.build_selected.clone(),
+            Action::BuildOpenInSolidCraft => {
+                let (Some(area), Some(number)) = (self.build.clone(), self.build_selected.clone()) else {
+                    return;
+                };
+                match build::item_dir(&area, &number) {
+                    Ok(directory) => {
+                        let model = directory.join("model.sc");
+                        self.launch(&model);
+                        if !self.message.starts_with("Could not") {
+                            self.message = format!(
+                                "Opened {number} in SolidCraft; it is edited in place. Save it, then use Regenerate previews"
+                            );
+                        }
+                    }
+                    Err(error) => self.message = format!("Could not open {number}: {error:#}"),
+                }
+            }
+            Action::BuildPreviews => {
+                let (Some(area), Some(number)) = (self.build.clone(), self.build_selected.clone()) else {
+                    return;
+                };
+                self.message = match build::regenerate_previews(&area, &number) {
+                    Ok(_) => format!("Made the previews of {number} again"),
+                    Err(error) => format!("Could not make the previews: {error:#}"),
+                };
+                self.image_path = None;
+                self.image = None;
+                self.reload_build();
+            }
+            Action::BuildOpenFolder => {
+                let folder = match (&self.build, &self.build_selected) {
+                    (Some(area), Some(number)) => build::item_dir(area, number).ok(),
+                    (Some(area), None) => Some(area.root().to_path_buf()),
+                    _ => None,
+                };
+                if let Some(folder) = folder {
+                    if let Err(error) = open_with_default(&folder) {
+                        self.message = format!("Could not open {}: {error:#}", folder.display());
+                    }
+                }
+            }
+            Action::OpenDocsFolder => {
+                let Some(project) = &self.project else {
+                    return;
+                };
+                let folder = docs::category_dir(project, self.doc_category);
+                if let Err(error) = std::fs::create_dir_all(&folder).map_err(anyhow::Error::from).and_then(|()| open_with_default(&folder)) {
+                    self.message = format!("Could not open {}: {error:#}", folder.display());
+                }
+            }
             Action::OpenFile(path) => {
                 if let Err(error) = open_with_default(&path) {
                     self.message = format!("Could not open {}: {error:#}", path.display());
                 }
             }
             Action::ShowIso => {
-                self.tab = Tab::Viewer;
+                self.show_viewer();
                 self.show_3d = false;
             }
             Action::Show3d => {
-                self.tab = Tab::Viewer;
+                self.show_viewer();
                 self.show_3d = true;
             }
             Action::ExportBomCsv => self.export_bom_csv(),
@@ -1552,6 +1845,11 @@ impl EdmApp {
             return;
         };
         let dir = project.revision_dir(number, &revision.id);
+        self.draw_preview_in(ui, context, &dir);
+    }
+
+    /// Shows the `iso.png` of a revision folder.
+    fn draw_preview_in(&mut self, ui: &mut egui::Ui, context: &egui::Context, dir: &Path) {
         let png_path = dir.join("iso.png");
         if png_path.is_file() && self.image_path.as_ref() != Some(&png_path) {
             if let Ok(image) = image::open(&png_path) {
@@ -1580,11 +1878,15 @@ impl EdmApp {
                 (RibbonTab::Project, "Project"),
                 (RibbonTab::Design, "Design"),
                 (RibbonTab::Make, "Make"),
+                (RibbonTab::Build, "Build"),
                 (RibbonTab::View, "View"),
             ] {
                 let text = egui::RichText::new(title).size(14.0);
                 if ui.selectable_label(self.ribbon_tab == tab, text).clicked() {
                     self.ribbon_tab = tab;
+                    if tab != RibbonTab::View {
+                        self.area = tab;
+                    }
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1599,6 +1901,9 @@ impl EdmApp {
         });
         ui.separator();
         let on = self.enabled();
+        let build_item = self.build_row().is_some();
+        let build_exists = self.build.is_some();
+        let preview_on = if self.shown_area() == RibbonTab::Build { build_item } else { on.part };
         let mut push = |condition: bool, action: Action| {
             if condition {
                 actions.push(action);
@@ -1616,9 +1921,31 @@ impl EdmApp {
                         Action::OpenProject,
                     );
                     push(
-                        ribbon::large_button(ui, Icon::Refresh, "Refresh", on.project, "Re-read parts, revisions and locks from disk"),
+                        ribbon::large_button(ui, Icon::Refresh, "Refresh", on.project, "Re-read parts, revisions, locks and documents from disk"),
                         Action::Refresh,
                     );
+                });
+                let category = self.doc_category;
+                let chosen = self.doc_selected.clone();
+                ribbon::group(ui, "Documents", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::AddFiles, "Add", on.project, &format!("Add files to {}; a file with the name of a document there replaces it", category.title())),
+                        Action::AddDocuments,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Revise, "Replace", on.project && chosen.is_some(), "Replace the chosen document with a new file; the old one is kept in .replaced/"),
+                        Action::ReplaceDocument(category, chosen.clone().unwrap_or_default()),
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Delete, "Delete", on.project && chosen.is_some(), "Delete the chosen document (moved to deleted/docs/)"),
+                        Action::DeleteDocument(category, chosen.clone().unwrap_or_default()),
+                    );
+                    ui.vertical(|ui| {
+                        push(
+                            ribbon::small_button(ui, Icon::OpenFolder, "Open folder", on.project, "Show the folder of this category in the file manager"),
+                            Action::OpenDocsFolder,
+                        );
+                    });
                 });
                 ribbon::group(ui, "Workspace", |ui| {
                     push(
@@ -1645,22 +1972,10 @@ impl EdmApp {
                         );
                     });
                 });
-                ribbon::group(ui, "Check out / in", |ui| {
-                    push(
-                        ribbon::large_button(ui, Icon::CheckOut, "Check out", on.part && !on.checked_out_here, "Copy the part and its children to the workspace and lock it for editing"),
-                        Action::CheckOut,
-                    );
-                    push(
-                        ribbon::large_button(ui, Icon::AddToWorkspace, "Add to workspace", on.part, "Copy the part to the workspace without locking it, e.g. to use it in a new assembly"),
-                        Action::AddToWorkspace,
-                    );
+                ribbon::group(ui, "Check in", |ui| {
                     push(
                         ribbon::large_button(ui, Icon::CheckIn, "Check in", on.workspace, "Store changed files and register new SolidCraft files as parts"),
                         Action::CheckIn,
-                    );
-                    push(
-                        ribbon::large_button(ui, Icon::RemoveFromWorkspace, "Remove from workspace", on.in_workspace, "Remove the part's files from the workspace and release its lock; it stays in the project"),
-                        Action::RemoveFromWorkspace,
                     );
                 });
                 ribbon::group(ui, "Baselines", |ui| {
@@ -1727,6 +2042,24 @@ impl EdmApp {
                     push(
                         ribbon::large_button(ui, Icon::Refresh, "Update parts", on.in_work, "Reload the current geometry of the parts an in-work assembly (and its in-work sub-assemblies) links to, and make its 3MF and PNG again"),
                         Action::UpdateParts,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Move, "Move to Build", on.part && !on.external, "Move a fixture, rig or other building aid into the Build area (no release); the part is deleted here"),
+                        Action::MoveToBuild,
+                    );
+                });
+                ribbon::group(ui, "Workspace", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::CheckOut, "Check out", on.part && !on.checked_out_here, "Copy the part and its children to the workspace and lock it for editing"),
+                        Action::CheckOut,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::AddToWorkspace, "Add to workspace", on.part, "Copy the part to the workspace without locking it, e.g. to use it in a new assembly"),
+                        Action::AddToWorkspace,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::RemoveFromWorkspace, "Remove from workspace", on.in_workspace, "Remove the part's files from the workspace and release its lock; it stays in the project"),
+                        Action::RemoveFromWorkspace,
                     );
                 });
                 ribbon::group(ui, "Other projects", |ui| {
@@ -1810,18 +2143,60 @@ impl EdmApp {
                     );
                 });
             }
+            RibbonTab::Build => {
+                ribbon::group(ui, "Create", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::PartNew, "New part", on.project, "Create a Build item (fixture, protective plate, holding device) from a SolidCraft file and optional documents"),
+                        Action::BuildNewPart,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::ImportStep, "Import STEP", on.project, "Import a STEP file into Build: its parts and assemblies become Build items"),
+                        Action::BuildImportStep,
+                    );
+                });
+                ribbon::group(ui, "Edit", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::AddFiles, "Add / replace files", build_item, "Add files or replace files of the same name; a .sc replaces the model and makes new previews"),
+                        Action::BuildAddFiles,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Delete, "Delete", build_item, "Delete the Build item (moved to build/deleted/)"),
+                        Action::BuildDelete,
+                    );
+                });
+                ribbon::group(ui, "Open", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::OpenSolidCraft, "Open in SolidCraft", build_item, "Open the model in SolidCraft; it is changed in place (there is no release)"),
+                        Action::BuildOpenInSolidCraft,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::Refresh, "Regenerate previews", build_item, "Make the 3MF and ISO PNG again and record the checksums, e.g. after saving in SolidCraft"),
+                        Action::BuildPreviews,
+                    );
+                    ui.vertical(|ui| {
+                        push(
+                            ribbon::small_button(ui, Icon::OpenFolder, "Open folder", build_exists, "Show the item's files in the file manager"),
+                            Action::BuildOpenFolder,
+                        );
+                    });
+                });
+                ui.vertical(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Build items have no release; they are changed in place.").small().weak());
+                });
+            }
             RibbonTab::View => {
                 ribbon::group(ui, "Preview", |ui| {
                     push(
-                        ribbon::large_button(ui, Icon::ViewIso, "ISO image", on.part, "Show the rendered ISO PNG"),
+                        ribbon::large_button(ui, Icon::ViewIso, "ISO image", preview_on, "Show the rendered ISO PNG"),
                         Action::ShowIso,
                     );
                     push(
-                        ribbon::large_button(ui, Icon::View3d, "3D viewer", on.part, "Rotate and zoom the 3MF model"),
+                        ribbon::large_button(ui, Icon::View3d, "3D viewer", preview_on, "Rotate and zoom the 3MF model"),
                         Action::Show3d,
                     );
                     push(
-                        ribbon::large_button(ui, Icon::ResetView, "Reset view", on.part, "Back to the isometric start view"),
+                        ribbon::large_button(ui, Icon::ResetView, "Reset view", preview_on, "Back to the isometric start view"),
                         Action::ResetView,
                     );
                 });
@@ -1867,29 +2242,8 @@ impl EdmApp {
                 &self.releases,
             );
         });
-        let categories = self.categories();
-        ui.horizontal(|ui| {
-            ui.label("Category");
-            let label = if self.category_filter.is_empty() {
-                "All parts".to_owned()
-            } else {
-                self.category_filter.clone()
-            };
-            egui::ComboBox::from_id_salt("category-filter")
-                .width(ui.available_width() - 8.0)
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.category_filter, String::new(), "All parts");
-                    for category in &categories {
-                        ui.selectable_value(&mut self.category_filter, category.clone(), category);
-                    }
-                })
-                .response
-                .on_hover_text("Show only the parts with this category, e.g. tools or rigs");
-        });
         ui.separator();
         let mut clicked = None;
-        let filter = self.category_filter.clone();
         // A release shows only its own tree; parts made later or left out are not part of it.
         let release_only = self.configuration.starts_with("release:");
         let tree_rows: Vec<PartRow> = if release_only {
@@ -1907,12 +2261,7 @@ impl EdmApp {
             workspace_parts: &self.workspace_parts,
         };
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            if !filter.is_empty() {
-                // A category is a flat selection (tools are rarely in the product structure).
-                for row in self.parts.iter().filter(|row| row.part.has_category(&filter)) {
-                    ui.horizontal(|ui| part_row(ui, row, None, &view, &mut clicked, actions));
-                }
-            } else if self.flat_list {
+            if self.flat_list {
                 for row in &self.parts {
                     ui.horizontal(|ui| part_row(ui, row, None, &view, &mut clicked, actions));
                 }
@@ -1966,7 +2315,6 @@ impl EdmApp {
                 ("History", Tab::History),
                 ("BOM", Tab::Bom),
                 ("Where used", Tab::WhereUsed),
-                ("Manufacturing", Tab::Manufacturing),
                 ("Viewer", Tab::Viewer),
             ] {
                 if ui.selectable_label(self.tab == tab, title).clicked() {
@@ -1995,10 +2343,6 @@ impl EdmApp {
             return;
         };
         let revision_dir = project.revision_dir(&part.number, &revision.id);
-        if self.category_edit.0 != part.number {
-            self.category_edit = (part.number.clone(), part.category.clone());
-        }
-        let categories = self.categories();
         match self.tab {
             Tab::Info => {
                 egui::Grid::new("info").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
@@ -2031,19 +2375,6 @@ impl EdmApp {
                         ui.label(value);
                         ui.end_row();
                     }
-                    ui.label(egui::RichText::new("Category").strong());
-                    ui.horizontal(|ui| {
-                        category_field(ui, "info-category", &mut self.category_edit.1, &categories);
-                        let changed = self.category_edit.1.trim() != part.category;
-                        if ui
-                            .add_enabled(changed, egui::Button::new("Set"))
-                            .on_hover_text("Save the category, e.g. tool or rig; empty clears it")
-                            .clicked()
-                        {
-                            actions.push(Action::SetCategory(self.category_edit.1.trim().to_owned()));
-                        }
-                    });
-                    ui.end_row();
                     if let Some(origin) = &part.origin {
                         ui.label(egui::RichText::new("From project").strong());
                         ui.horizontal(|ui| {
@@ -2066,64 +2397,81 @@ impl EdmApp {
                 });
             }
             Tab::Files => {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    egui::Grid::new("files").num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
-                        for file in &revision.files {
-                            ui.label(&file.name);
-                            ui.label(
-                                egui::RichText::new(format!("SHA-256 {}", &file.sha256[..file.sha256.len().min(12)]))
-                                    .monospace()
-                                    .weak(),
-                            );
-                            if file.name.to_ascii_lowercase().ends_with(".sc") {
-                                if ui
-                                    .add(egui::Button::image_and_text(Icon::OpenSolidCraft.image(16.0), "Open in SolidCraft"))
-                                    .clicked()
-                                {
-                                    actions.push(Action::OpenInSolidCraft);
-                                }
-                            } else if ui.button("Open").clicked() {
-                                actions.push(Action::OpenFile(revision_dir.join(&file.name)));
-                            }
-                            ui.end_row();
-                        }
-                    });
-                    let addenda = addenda::addenda(&project, &part.number, &revision.id).unwrap_or_default();
-                    if !addenda.is_empty() || revision.state != RevisionState::InWork {
-                        ui.add_space(10.0);
+                // Manufacturing below a draggable separator, the engineering files above it.
+                let height = ui.available_height();
+                egui::TopBottomPanel::bottom("files-manufacturing")
+                    .resizable(true)
+                    .default_height(height * 0.55)
+                    .height_range(80.0..=(height - 80.0).max(80.0))
+                    .show_inside(ui, |ui| {
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.add(Icon::Addendum.image(16.0));
-                            ui.label(egui::RichText::new("Added after release").strong());
-                            if !part.is_external()
-                                && revision.state != RevisionState::InWork
-                                && ui.small_button("Add…").on_hover_text("Add files to this released revision without revising it").clicked()
-                            {
-                                actions.push(Action::AddAddendum);
-                            }
+                            ui.add(Icon::Manufacturing.image(16.0));
+                            ui.label(egui::RichText::new("Manufacturing").strong());
                         });
-                        if addenda.is_empty() {
-                            ui.label(egui::RichText::new("None").weak());
-                        }
-                        let marker = egui::Color32::from_rgb(230, 81, 0);
-                        let addenda_dir = addenda::addenda_dir(&project, &part.number, &revision.id);
-                        egui::Grid::new("addenda").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
-                            for item in &addenda {
-                                ui.label(&item.name);
-                                ui.label(egui::RichText::new("ADDED AFTER RELEASE").small().strong().color(marker));
-                                ui.label(format!("{} · {}", local_time(&item.added), item.user))
-                                    .on_hover_text(format!("SHA-256 {}", item.sha256));
-                                if ui.button("Open").clicked() {
-                                    actions.push(Action::OpenFile(addenda_dir.join(&item.name)));
+                        self.manufacturing_tab(ui, &project, &part, actions);
+                    });
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    ui.label(egui::RichText::new("Engineering").strong());
+                    egui::ScrollArea::vertical().id_salt("engineering-files").auto_shrink(false).show(ui, |ui| {
+                        egui::Grid::new("files").num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
+                            for file in &revision.files {
+                                ui.label(&file.name);
+                                ui.label(
+                                    egui::RichText::new(format!("SHA-256 {}", &file.sha256[..file.sha256.len().min(12)]))
+                                        .monospace()
+                                        .weak(),
+                                );
+                                if file.name.to_ascii_lowercase().ends_with(".sc") {
+                                    if ui
+                                        .add(egui::Button::image_and_text(Icon::OpenSolidCraft.image(16.0), "Open in SolidCraft"))
+                                        .clicked()
+                                    {
+                                        actions.push(Action::OpenInSolidCraft);
+                                    }
+                                } else if ui.button("Open").clicked() {
+                                    actions.push(Action::OpenFile(revision_dir.join(&file.name)));
                                 }
                                 ui.end_row();
-                                if !item.note.is_empty() {
-                                    ui.label("");
-                                    ui.label(egui::RichText::new(&item.note).italics());
-                                    ui.end_row();
-                                }
                             }
                         });
-                    }
+                        let addenda = addenda::addenda(&project, &part.number, &revision.id).unwrap_or_default();
+                        if !addenda.is_empty() || revision.state != RevisionState::InWork {
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.add(Icon::Addendum.image(16.0));
+                                ui.label(egui::RichText::new("Added after release").strong());
+                                if !part.is_external()
+                                    && revision.state != RevisionState::InWork
+                                    && ui.small_button("Add…").on_hover_text("Add files to this released revision without revising it").clicked()
+                                {
+                                    actions.push(Action::AddAddendum);
+                                }
+                            });
+                            if addenda.is_empty() {
+                                ui.label(egui::RichText::new("None").weak());
+                            }
+                            let marker = egui::Color32::from_rgb(230, 81, 0);
+                            let addenda_dir = addenda::addenda_dir(&project, &part.number, &revision.id);
+                            egui::Grid::new("addenda").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                                for item in &addenda {
+                                    ui.label(&item.name);
+                                    ui.label(egui::RichText::new("ADDED AFTER RELEASE").small().strong().color(marker));
+                                    ui.label(format!("{} · {}", local_time(&item.added), item.user))
+                                        .on_hover_text(format!("SHA-256 {}", item.sha256));
+                                    if ui.button("Open").clicked() {
+                                        actions.push(Action::OpenFile(addenda_dir.join(&item.name)));
+                                    }
+                                    ui.end_row();
+                                    if !item.note.is_empty() {
+                                        ui.label("");
+                                        ui.label(egui::RichText::new(&item.note).italics());
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                        }
+                    });
                 });
             }
             Tab::History => {
@@ -2320,7 +2668,6 @@ impl EdmApp {
                     self.image = None;
                 }
             }
-            Tab::Manufacturing => self.manufacturing_tab(ui, &project, &part, actions),
             Tab::Viewer => {
                 let mesh = revision_dir.join("model.3mf");
                 let has_mesh = mesh.is_file();
@@ -2364,6 +2711,522 @@ impl EdmApp {
         self.verify_window(context);
         self.addendum_dialog(context);
         self.mfg_new_dialog(context);
+        self.document_dialog(context);
+        self.document_delete_dialog(context);
+        self.build_delete_dialog(context);
+        self.move_to_build_dialog(context);
+    }
+
+    fn move_to_build_dialog(&mut self, context: &egui::Context) {
+        let Some(dialog) = self.move_to_build.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let warning = egui::Color32::from_rgb(198, 40, 40);
+        egui::Window::new("Move to Build")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(context, |ui| {
+                ui.label(egui::RichText::new(&dialog.title).strong());
+                if !dialog.category.is_empty() {
+                    ui.label(format!("Tagged as {}.", dialog.category));
+                }
+                if dialog.blockers.is_empty() {
+                    ui.label("Its latest revision's files, name and description become a new Build item, which has no release. The part is then deleted here (moved to deleted/, where it can be restored); its history stays there.");
+                } else {
+                    for blocker in &dialog.blockers {
+                        ui.label(egui::RichText::new(format!("Cannot move: {blocker}.")).color(warning));
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(dialog.blockers.is_empty(), egui::Button::image_and_text(Icon::Move.image(16.0), "Move to Build"))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !confirm {
+            self.move_to_build = Some(dialog);
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        match build::move_to_build(project, &dialog.number) {
+            Ok(item) => {
+                self.message = format!("Moved {} to Build as {} {}", dialog.number, item.number, item.name);
+                self.build_selected = Some(item.number);
+                self.reload();
+            }
+            Err(error) => {
+                self.message = format!("Could not move {}: {error:#}", dialog.number);
+                self.reload();
+            }
+        }
+    }
+
+    /// The Build tab's left panel: the Build items.
+    fn build_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.add(Icon::Build.image(20.0));
+            ui.heading("Build");
+        });
+        ui.label(egui::RichText::new("Fixtures, protective plates, holding devices").small().weak());
+        ui.separator();
+        if self.build_rows.is_empty() {
+            ui.label("No Build items yet.");
+            ui.add_space(6.0);
+            if ui.add(egui::Button::image_and_text(Icon::PartNew.image(16.0), "New part…")).clicked() {
+                actions.push(Action::BuildNewPart);
+            }
+            if ui.add(egui::Button::image_and_text(Icon::ImportStep.image(16.0), "Import STEP…")).clicked() {
+                actions.push(Action::BuildImportStep);
+            }
+            return;
+        }
+        let mut clicked = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for row in &self.build_rows {
+                ui.horizontal(|ui| {
+                    let icon = match row.part.kind {
+                        PartKind::Part => Icon::Part,
+                        PartKind::Assembly => Icon::Assembly,
+                    };
+                    ui.add(icon.image(16.0));
+                    let selected = self.build_selected.as_ref() == Some(&row.part.number);
+                    if ui
+                        .selectable_label(selected, format!("{}  {}", row.part.number, row.part.name))
+                        .on_hover_text(&row.part.description)
+                        .clicked()
+                    {
+                        clicked = Some(row.part.number.clone());
+                    }
+                });
+            }
+        });
+        if let Some(number) = clicked {
+            if self.build_selected.as_ref() != Some(&number) {
+                self.image_path = None;
+                self.image = None;
+            }
+            self.build_selected = Some(number);
+        }
+    }
+
+    /// The Build tab's centre: Info, Files and Viewer of the chosen Build item.
+    fn build_details(&mut self, ui: &mut egui::Ui, context: &egui::Context, actions: &mut Vec<Action>) {
+        let (Some(area), Some(row)) = (self.build.clone(), self.build_row().cloned()) else {
+            ui.centered_and_justified(|ui| {
+                ui.label("Create a Build item or import a STEP file to begin. Build items have no release process.")
+            });
+            return;
+        };
+        let part = row.part;
+        ui.heading(format!("{} — {}", part.number, part.name));
+        ui.horizontal(|ui| {
+            for (title, tab) in [("Info", Tab::Info), ("Files", Tab::Files), ("Viewer", Tab::Viewer)] {
+                if ui.selectable_label(self.build_tab == tab, title).clicked() {
+                    self.build_tab = tab;
+                }
+            }
+        });
+        ui.separator();
+        let Some(revision) = row.latest else {
+            ui.label("This item has no files yet.");
+            return;
+        };
+        let directory = area.revision_dir(&part.number, &revision.id);
+        match self.build_tab {
+            Tab::Files => {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    egui::Grid::new("build-files").num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
+                        for file in &revision.files {
+                            ui.label(&file.name);
+                            ui.label(
+                                egui::RichText::new(format!("SHA-256 {}", &file.sha256[..file.sha256.len().min(12)]))
+                                    .monospace()
+                                    .weak(),
+                            );
+                            if file.name.to_ascii_lowercase().ends_with(".sc") {
+                                if ui
+                                    .add(egui::Button::image_and_text(Icon::OpenSolidCraft.image(16.0), "Open in SolidCraft"))
+                                    .clicked()
+                                {
+                                    actions.push(Action::BuildOpenInSolidCraft);
+                                }
+                            } else if ui.button("Open").clicked() {
+                                actions.push(Action::OpenFile(directory.join(&file.name)));
+                            }
+                            let generated = matches!(file.name.as_str(), "model.sc" | "model.3mf" | "iso.png");
+                            if !generated
+                                && ui
+                                    .add(egui::Button::image_and_text(Icon::Delete.image(14.0), "Remove").small())
+                                    .on_hover_text("Remove this file from the Build item")
+                                    .clicked()
+                            {
+                                actions.push(Action::BuildRemoveFile(file.name.clone()));
+                            } else if generated {
+                                ui.label("");
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::image_and_text(Icon::AddFiles.image(16.0), "Add / replace files…")).clicked() {
+                            actions.push(Action::BuildAddFiles);
+                        }
+                        if ui.add(egui::Button::image_and_text(Icon::OpenFolder.image(16.0), "Open folder")).clicked() {
+                            actions.push(Action::BuildOpenFolder);
+                        }
+                    });
+                });
+            }
+            Tab::Viewer => {
+                let mesh = directory.join("model.3mf");
+                let has_mesh = mesh.is_file();
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(!self.show_3d, "ISO PNG").clicked() {
+                        self.show_3d = false;
+                    }
+                    if has_mesh && ui.selectable_label(self.show_3d, "Interactive 3D").clicked() {
+                        self.show_3d = true;
+                    }
+                });
+                if has_mesh && self.show_3d {
+                    viewer::show(ui, &mesh, &mut self.viewer_angle, &mut self.viewer_tilt, &mut self.viewer_zoom);
+                } else {
+                    self.draw_preview_in(ui, context, &directory);
+                }
+            }
+            _ => {
+                egui::Grid::new("build-info").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                    let kind = match part.kind {
+                        PartKind::Part => "Part",
+                        PartKind::Assembly => "Assembly",
+                    };
+                    for (label, value) in [
+                        ("Type", kind.to_owned()),
+                        ("Description", part.description.clone()),
+                        ("Created", local_time(&revision.created)),
+                        ("Files", revision.files.len().to_string()),
+                        ("Release", "none (Build items are changed in place)".to_owned()),
+                        ("Folder", directory.display().to_string()),
+                    ] {
+                        ui.label(egui::RichText::new(label).strong());
+                        ui.label(value);
+                        ui.end_row();
+                    }
+                    if !revision.bom.is_empty() {
+                        ui.label(egui::RichText::new("Uses").strong());
+                        ui.label(
+                            revision
+                                .bom
+                                .iter()
+                                .map(|entry| format!("{} ×{}", entry.number, entry.qty))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                        ui.end_row();
+                    }
+                });
+            }
+        }
+    }
+
+    fn build_delete_dialog(&mut self, context: &egui::Context) {
+        let Some(number) = self.build_delete.clone() else {
+            return;
+        };
+        let blockers = self
+            .build
+            .as_ref()
+            .and_then(|area| area.delete_blockers(&number).ok())
+            .unwrap_or_default();
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Delete Build item")
+            .open(&mut open)
+            .collapsible(false)
+            .show(context, |ui| {
+                ui.label(format!("Delete {number}?"));
+                if blockers.is_empty() {
+                    ui.label(egui::RichText::new("It is moved to build/deleted/ in the project folder; its number is not reused.").small());
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!("It cannot be deleted because {}.", blockers.join(" and ")))
+                            .color(egui::Color32::from_rgb(198, 40, 40)),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(blockers.is_empty(), egui::Button::image_and_text(Icon::Delete.image(16.0), "Delete"))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            self.build_delete = None;
+            return;
+        }
+        if !confirm {
+            return;
+        }
+        self.build_delete = None;
+        let Some(area) = self.build.clone() else {
+            return;
+        };
+        self.message = match area.delete_part(&number) {
+            Ok(target) => format!("Deleted {number}; it was moved to {}", target.display()),
+            Err(error) => format!("Could not delete {number}: {error:#}"),
+        };
+        self.image_path = None;
+        self.image = None;
+        self.reload_build();
+    }
+
+    /// The Project tab's left panel: the document categories.
+    fn docs_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add(Icon::Document.image(20.0));
+            ui.heading("Documents");
+        });
+        ui.separator();
+        for category in DocCategory::ALL {
+            let count = self.doc_counts.get(&category).copied().unwrap_or(0);
+            let text = egui::RichText::new(format!("{}  ({count})", category.title())).size(15.0);
+            if ui.selectable_label(self.doc_category == category, text).clicked() && self.doc_category != category {
+                self.doc_category = category;
+                self.doc_selected = None;
+                self.reload_docs();
+            }
+            ui.add_space(2.0);
+        }
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Project-level files without revisions or release. Parts and assemblies are on the Design, Make and Build tabs.").small().weak());
+    }
+
+    /// The Project tab's centre: the documents of the chosen category.
+    fn docs_view(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let category = self.doc_category;
+        ui.horizontal(|ui| {
+            ui.heading(category.title());
+            if ui.add(egui::Button::image_and_text(Icon::AddFiles.image(16.0), "Add…")).clicked() {
+                actions.push(Action::AddDocuments);
+            }
+        });
+        ui.label(egui::RichText::new(docs::category_dir(project, category).display().to_string()).small().weak());
+        ui.separator();
+        if self.docs.is_empty() {
+            ui.label("No documents yet. Use Add to copy files here (PDF, office documents, reports, …).");
+            return;
+        }
+        let mut chosen = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::Grid::new("documents").num_columns(6).striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
+                for heading in ["Name", "Date", "User", "Note", "", ""] {
+                    ui.label(egui::RichText::new(heading).strong());
+                }
+                ui.end_row();
+                for document in &self.docs {
+                    let selected = self.doc_selected.as_ref() == Some(&document.name);
+                    let response = ui.selectable_label(selected, &document.name).on_hover_text(format!("SHA-256 {}", document.sha256));
+                    if response.clicked() {
+                        chosen = Some(document.name.clone());
+                    }
+                    if response.double_clicked() {
+                        actions.push(Action::OpenFile(docs::document_path(project, category, &document.name)));
+                    }
+                    ui.label(if document.added.is_empty() { String::new() } else { local_time(&document.added) });
+                    ui.label(&document.user);
+                    let mut note = egui::RichText::new(&document.note);
+                    if document.user.is_empty() {
+                        note = note.weak().italics();
+                    }
+                    let note = ui.label(note);
+                    if !document.replaced.is_empty() {
+                        note.on_hover_text(format!("Replaced {} time(s); older versions are in .replaced/", document.replaced.len()));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Open").clicked() {
+                            actions.push(Action::OpenFile(docs::document_path(project, category, &document.name)));
+                        }
+                        if ui.button("Replace…").clicked() {
+                            actions.push(Action::ReplaceDocument(category, document.name.clone()));
+                        }
+                    });
+                    if ui.add(egui::Button::image_and_text(Icon::Delete.image(14.0), "Delete")).clicked() {
+                        actions.push(Action::DeleteDocument(category, document.name.clone()));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(name) = chosen {
+            self.doc_selected = Some(name);
+        }
+    }
+
+    fn document_dialog(&mut self, context: &egui::Context) {
+        let Some(mut dialog) = self.doc_dialog.take() else {
+            return;
+        };
+        let Some(project) = &self.project else {
+            return;
+        };
+        let existing: BTreeSet<String> = docs::documents(project, dialog.category)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|document| document.name)
+            .collect();
+        let file_name = |path: &PathBuf| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let warning = egui::Color32::from_rgb(230, 81, 0);
+        let title = match &dialog.replace {
+            Some(name) => format!("Replace {name}"),
+            None => format!("Add to {}", dialog.category.title()),
+        };
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(480.0)
+            .show(context, |ui| {
+                let mut replacing = 0;
+                for file in &dialog.files {
+                    let name = file_name(file);
+                    ui.horizontal(|ui| {
+                        ui.label(file.display().to_string());
+                        if let Some(target) = &dialog.replace {
+                            ui.label(egui::RichText::new(format!("replaces {target}")).color(warning));
+                            replacing += 1;
+                        } else if existing.contains(&name) {
+                            ui.label(egui::RichText::new("exists already: replaces it").color(warning));
+                            replacing += 1;
+                        }
+                    });
+                }
+                if replacing > 0 {
+                    ui.label(egui::RichText::new("Replaced documents keep their older file in .replaced/.").small());
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Note");
+                    ui.add(egui::TextEdit::singleline(&mut dialog.note).desired_width(360.0).hint_text("e.g. customer revision 3"));
+                });
+                if let Some(error) = &dialog.error {
+                    ui.label(egui::RichText::new(error).color(egui::Color32::from_rgb(198, 40, 40)));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let label = if replacing == dialog.files.len() { "Replace" } else if replacing > 0 { "Add and replace" } else { "Add" };
+                    if ui.button(label).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !confirm {
+            self.doc_dialog = Some(dialog);
+            return;
+        }
+        let category = dialog.category;
+        let result = (|| -> Result<usize> {
+            if let Some(target) = &dialog.replace {
+                docs::replace_document(project, category, target, &dialog.files[0], &dialog.note)?;
+                return Ok(1);
+            }
+            let (replace, add): (Vec<PathBuf>, Vec<PathBuf>) =
+                dialog.files.iter().cloned().partition(|file| existing.contains(&file_name(file)));
+            if !add.is_empty() {
+                docs::add_documents(project, category, &add, &dialog.note)?;
+            }
+            for file in &replace {
+                docs::replace_document(project, category, &file_name(file), file, &dialog.note)?;
+            }
+            Ok(dialog.files.len())
+        })();
+        match result {
+            Ok(count) => {
+                self.message = format!("Stored {count} document(s) in {}", category.title());
+                self.doc_selected = dialog.replace.clone().or_else(|| dialog.files.first().map(file_name));
+                self.reload_docs();
+            }
+            Err(error) => {
+                dialog.error = Some(format!("{error:#}"));
+                self.doc_dialog = Some(dialog);
+                self.reload_docs();
+            }
+        }
+    }
+
+    fn document_delete_dialog(&mut self, context: &egui::Context) {
+        let Some((category, name)) = self.doc_delete.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Delete document")
+            .open(&mut open)
+            .collapsible(false)
+            .show(context, |ui| {
+                ui.label(format!("Delete {name} from {}?", category.title()));
+                ui.label(egui::RichText::new("It is moved, with its older versions, to deleted/docs/ in the project folder.").small());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::image_and_text(Icon::Delete.image(16.0), "Delete")).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            self.doc_delete = None;
+            return;
+        }
+        if !confirm {
+            return;
+        }
+        self.doc_delete = None;
+        let Some(project) = &self.project else {
+            return;
+        };
+        self.message = match docs::delete_document(project, category, &name) {
+            Ok(target) => format!("Deleted {name}; it was moved to {}", target.display()),
+            Err(error) => format!("Could not delete {name}: {error:#}"),
+        };
+        self.reload_docs();
     }
 
     /// Opens the release form of the shown released revision, writing it first when missing
@@ -2482,19 +3345,25 @@ impl EdmApp {
                     ui.end_row();
                     ui.label("PrusaSlicer");
                     ui.vertical(|ui| {
-                        let hint = dialog.prusaslicer_found.clone().unwrap_or_else(|| "prusa-slicer".to_owned());
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut dialog.prusaslicer).hint_text(hint).desired_width(260.0))
-                                .on_hover_text("Program (command line) that opens 3MF files for the manufacturing work folder; found automatically when empty");
+                            ui.add(egui::TextEdit::singleline(&mut dialog.prusaslicer).hint_text(slicer::DEFAULT_PRUSASLICER).desired_width(260.0))
+                                .on_hover_text(format!("Program (command line) that opens 3MF files for the manufacturing work folder; the file is added at the end. {} when empty", slicer::DEFAULT_PRUSASLICER));
                             if ui.button("Choose…").clicked() {
                                 if let Some(path) = rfd::FileDialog::new().set_title("PrusaSlicer program").pick_file() {
                                     dialog.prusaslicer = path.display().to_string();
                                 }
                             }
+                            if ui
+                                .add_enabled(dialog.prusaslicer_found.is_some(), egui::Button::new("Use found"))
+                                .on_hover_text("Take the command of the installed desktop entry or of prusa-slicer on the PATH")
+                                .clicked()
+                            {
+                                dialog.prusaslicer = dialog.prusaslicer_found.clone().unwrap_or_default();
+                            }
                         });
                         let found = match &dialog.prusaslicer_found {
                             Some(found) => format!("Found: {found}"),
-                            None => "Not found automatically (desktop entry or prusa-slicer on the PATH)".to_owned(),
+                            None => "No desktop entry or prusa-slicer on the PATH found".to_owned(),
                         };
                         ui.label(egui::RichText::new(found).small().weak());
                     });
@@ -2975,7 +3844,7 @@ impl EdmApp {
                     dialog.number, revision.id, revision.engineering
                 );
                 self.mfg_view = None;
-                self.tab = Tab::Manufacturing;
+                self.tab = Tab::Files;
                 self.reload();
             }
             Err(error) => {
@@ -3629,19 +4498,25 @@ impl EdmApp {
             return;
         }
         let mut create_part = false;
-        egui::Window::new("Create part")
+        let to_build = self.new_part_build;
+        let title = if to_build { "Create Build item" } else { "Create part" };
+        egui::Window::new(title)
             .open(&mut self.new_part_open)
             .collapsible(false)
             .show(context, |ui| {
+                if to_build {
+                    ui.label(egui::RichText::new("A fixture, protective plate or holding device in build/; it has no release.").small());
+                }
                 ui.label("Name");
                 ui.text_edit_singleline(&mut self.new_part_name);
-                ui.label("Workspace file stem (for example TEL-0001_tube)");
+                if to_build {
+                    ui.label("File stem (optional; made from the number and name when empty)");
+                } else {
+                    ui.label("Workspace file stem (for example TEL-0001_tube)");
+                }
                 ui.text_edit_singleline(&mut self.new_part_stem);
                 ui.label("Description");
                 ui.text_edit_singleline(&mut self.new_part_description);
-                ui.label("Category (optional, e.g. tool or rig)");
-                let categories = suggested_categories(&self.parts);
-                category_field(ui, "new-part-category", &mut self.new_part_category, &categories);
                 ui.checkbox(&mut self.new_part_assembly, "Assembly");
                 if ui.button("Select CAD model and optional documents…").clicked() {
                     if let Some(files) = rfd::FileDialog::new().pick_files() {
@@ -3656,6 +4531,35 @@ impl EdmApp {
         if !create_part {
             return;
         }
+        if to_build {
+            let result = self.build_area().and_then(|area| {
+                let stem = match self.new_part_stem.trim() {
+                    "" => format!("{}_{}", area.next_part_number()?, slug(&self.new_part_name, "item")),
+                    stem => stem.to_owned(),
+                };
+                area.create_part(
+                    &self.new_part_name,
+                    if self.new_part_assembly { PartKind::Assembly } else { PartKind::Part },
+                    &stem,
+                    &self.new_part_description,
+                    &self.new_part_files,
+                )
+            });
+            match result {
+                Ok(part) => {
+                    self.message = format!("Created Build item {} {}", part.number, part.name);
+                    self.new_part_open = false;
+                    self.new_part_name.clear();
+                    self.new_part_stem.clear();
+                    self.new_part_description.clear();
+                    self.new_part_files.clear();
+                    self.build_selected = Some(part.number);
+                    self.reload_build();
+                }
+                Err(error) => self.message = format!("Could not create the Build item: {error:#}"),
+            }
+            return;
+        }
         let result = self.project.as_ref().context("open a project first").and_then(|project| {
             project.create_part(
                 &self.new_part_name,
@@ -3668,13 +4572,6 @@ impl EdmApp {
                 &self.new_part_description,
                 &self.new_part_files,
             )
-            .and_then(|part| {
-                if self.new_part_category.trim().is_empty() {
-                    Ok(part)
-                } else {
-                    project.set_category(&part.number, &self.new_part_category)
-                }
-            })
         });
         match result {
             Ok(part) => {
@@ -3683,7 +4580,6 @@ impl EdmApp {
                 self.new_part_name.clear();
                 self.new_part_stem.clear();
                 self.new_part_description.clear();
-                self.new_part_category.clear();
                 self.new_part_files.clear();
                 self.selected = Some(part.number);
                 self.reload();
@@ -3721,7 +4617,11 @@ impl EdmApp {
                             format!(" ({} warning(s))", report.warnings.len())
                         }
                     );
-                    self.selected = report.top.first().cloned();
+                    if dialog.build {
+                        self.build_selected = report.top.first().cloned();
+                    } else {
+                        self.selected = report.top.first().cloned();
+                    }
                     self.reload();
                     return;
                 }
@@ -3737,7 +4637,19 @@ impl EdmApp {
         let mut start = false;
         let mut reread = false;
         let warning = egui::Color32::from_rgb(198, 40, 40);
-        egui::Window::new("Import STEP assembly")
+        let next = if dialog.build {
+            match &self.build {
+                Some(area) => area.next_part_number().unwrap_or_default(),
+                None => self
+                    .project
+                    .as_ref()
+                    .map(|project| format!("{}-B{:0width$}", project.config.number_prefix, 1, width = project.config.number_digits))
+                    .unwrap_or_default(),
+            }
+        } else {
+            self.project.as_ref().and_then(|project| project.next_part_number().ok()).unwrap_or_default()
+        };
+        egui::Window::new(if dialog.build { "Import STEP into Build" } else { "Import STEP assembly" })
             .open(&mut open)
             .collapsible(false)
             .default_width(520.0)
@@ -3758,11 +4670,6 @@ impl EdmApp {
                         ui.label(egui::RichText::new(format!("Cannot read this file: {error}")).color(warning));
                     }
                     Ok(structure) => {
-                        let next = self
-                            .project
-                            .as_ref()
-                            .and_then(|project| project.next_part_number().ok())
-                            .unwrap_or_default();
                         let selected = dialog.root.and_then(|root| structure.subtree(root).ok());
                         let counted = selected.as_ref().unwrap_or(structure);
                         // Nodes in the chosen subtree; the others are shown faded.
@@ -3859,7 +4766,18 @@ impl EdmApp {
             dialog.read();
         }
         if start {
-            if let Some(project) = self.project.clone() {
+            let target = if dialog.build {
+                match self.build_area() {
+                    Ok(area) => Some(area),
+                    Err(error) => {
+                        dialog.error = Some(format!("{error:#}"));
+                        None
+                    }
+                }
+            } else {
+                self.project.clone()
+            };
+            if let Some(project) = target {
                 let (sender, receiver) = mpsc::channel();
                 let path = dialog.path.clone();
                 let options = ImportOptions {
@@ -4145,11 +5063,25 @@ impl eframe::App for EdmApp {
         egui::TopBottomPanel::bottom("status").show(context, |ui| {
             ui.label(&self.message);
         });
-        egui::SidePanel::left("parts")
-            .resizable(true)
-            .default_width(260.0)
-            .show(context, |ui| self.part_list(ui, &mut actions));
-        egui::CentralPanel::default().show(context, |ui| self.details(ui, context, &mut actions));
+        if self.shown_area() == RibbonTab::Build && self.project.is_some() {
+            egui::SidePanel::left("build")
+                .resizable(true)
+                .default_width(260.0)
+                .show(context, |ui| self.build_list(ui, &mut actions));
+            egui::CentralPanel::default().show(context, |ui| self.build_details(ui, context, &mut actions));
+        } else if self.shown_area() == RibbonTab::Project && self.project.is_some() {
+            egui::SidePanel::left("documents")
+                .resizable(true)
+                .default_width(260.0)
+                .show(context, |ui| self.docs_panel(ui));
+            egui::CentralPanel::default().show(context, |ui| self.docs_view(ui, &mut actions));
+        } else {
+            egui::SidePanel::left("parts")
+                .resizable(true)
+                .default_width(260.0)
+                .show(context, |ui| self.part_list(ui, &mut actions));
+            egui::CentralPanel::default().show(context, |ui| self.details(ui, context, &mut actions));
+        }
         self.dialogs(context);
         for action in actions {
             self.perform(action);
@@ -4533,41 +5465,6 @@ fn tree_node(
     }
 }
 
-/// The suggested categories (`tool`, `rig`) and those the parts use, sorted, without duplicates.
-fn suggested_categories(rows: &[PartRow]) -> Vec<String> {
-    let mut categories: BTreeMap<String, String> = SUGGESTED_CATEGORIES
-        .iter()
-        .map(|category| (category.to_lowercase(), (*category).to_owned()))
-        .collect();
-    for row in rows {
-        if !row.part.category.is_empty() {
-            categories
-                .entry(row.part.category.to_lowercase())
-                .or_insert_with(|| row.part.category.clone());
-        }
-    }
-    categories.into_values().collect()
-}
-
-/// A category text field with a menu of the known categories.
-fn category_field(ui: &mut egui::Ui, id: &str, value: &mut String, categories: &[String]) {
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(value).desired_width(140.0).hint_text("none"));
-        egui::ComboBox::from_id_salt(id)
-            .width(24.0)
-            .selected_text("")
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(value.is_empty(), "(none)").clicked() {
-                    value.clear();
-                }
-                for category in categories {
-                    if ui.selectable_label(value == category, category).clicked() {
-                        *value = category.clone();
-                    }
-                }
-            });
-    });
-}
 
 /// Icon, number, name, revision, quantity and lock of one part, with its right-click menu.
 fn part_row(
@@ -4599,10 +5496,6 @@ fn part_row(
         text = text.weak();
     }
     let response = ui.selectable_label(view.selected == Some(row.part.number.as_str()), text);
-    if !row.part.category.is_empty() {
-        ui.label(egui::RichText::new(format!("[{}]", row.part.category)).small().weak())
-            .on_hover_text("Category");
-    }
     let response = if row.shown.is_none() && row.latest.is_some() {
         response.on_hover_text("Not in the chosen configuration")
     } else {

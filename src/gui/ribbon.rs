@@ -39,6 +39,9 @@ pub enum Icon {
     Settings,
     ExternalProject,
     SwitchRelease,
+    Build,
+    Document,
+    Move,
 }
 
 impl Icon {
@@ -82,6 +85,9 @@ impl Icon {
             Icon::Settings => egui::include_image!("../../assets/icons/settings.svg"),
             Icon::ExternalProject => egui::include_image!("../../assets/icons/external-project.svg"),
             Icon::SwitchRelease => egui::include_image!("../../assets/icons/switch-release.svg"),
+            Icon::Build => egui::include_image!("../../assets/icons/build.svg"),
+            Icon::Document => egui::include_image!("../../assets/icons/document.svg"),
+            Icon::Move => egui::include_image!("../../assets/icons/move.svg"),
         }
     }
 

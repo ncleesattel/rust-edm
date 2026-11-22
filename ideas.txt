@@ -21,3 +21,15 @@ Work on it in Prusa Slicer and then save the edited 3MF and GCODE file back to r
 8. [done: addenda, "added after release"] Engineering can release parts and assemblies with additional files like PDFs for reports and others.
 However after a release more information can become available that may need to be entered as well - without revising the part.
 Those files need a marker or note that they have been added after a release.
+
+I've got the following changes I'd like us to make.
+Before you change anything, can you check if everything is feasible and how you would go about to implement it.
+Can we group the files and manufacturing into files - as shown.
+The default to call the prusa slicer is: "flatpak run com.prusa3d.PrusaSlicer"
+Can we change the menu to be: "Project, Design, Make, Build, View"
+- when in the project mode, it doesn't display the Parts, but has elements for "Specification", "Technical Documents", "Analysis Reports"
+- Design and Make and stay mostly as they are - with the exception of rig and tools. These are now moved to "Build"
+- The "Build" menu does not show the parts view of design and make, but has its own folder as project.
+The Build needs to be able to store special assemblies or parts needed for building, such as drilling fixtures, protective plates, holding devices
+The parts in Build do not need a release status. STEP import is important as is the ability to delete and replace items (which should work fine from where we are)
+

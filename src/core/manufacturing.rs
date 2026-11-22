@@ -146,6 +146,7 @@ pub fn create_mfg(
     engineering: &str,
     comment: &str,
 ) -> Result<MfgRevision> {
+    project.ensure_not_build()?;
     project.ensure_own(number)?;
     ensure_not_mfg_locked(project, number)?;
     ensure_engineering_released(project, number, engineering)?;
@@ -312,6 +313,7 @@ pub fn revise_mfg(
     engineering: Option<&str>,
     comment: &str,
 ) -> Result<MfgRevision> {
+    project.ensure_not_build()?;
     project.ensure_own(number)?;
     ensure_not_mfg_locked(project, number)?;
     let previous = latest_mfg(project, number)?

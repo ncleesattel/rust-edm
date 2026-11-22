@@ -346,15 +346,27 @@ pub fn mfg_unlock(project: &Project, number: &str) -> Result<()> {
     Ok(())
 }
 
-/// The PrusaSlicer command line: the configured one, its desktop entry (also the flatpak
-/// `com.prusa3d.PrusaSlicer`), or `prusa-slicer`/`PrusaSlicer` on the `PATH`.
-pub fn resolve_prusaslicer(configured: &str) -> Result<String> {
-    if !configured.trim().is_empty() {
-        return Ok(configured.trim().to_owned());
+/// The command used when no PrusaSlicer command is configured: the flatpak from Flathub.
+pub const DEFAULT_PRUSASLICER: &str = "flatpak run com.prusa3d.PrusaSlicer";
+
+/// The PrusaSlicer command line: the configured one, else [`DEFAULT_PRUSASLICER`].
+/// [`detect_prusaslicer`] finds an installed one for the settings ("Use found").
+pub fn resolve_prusaslicer(configured: &str) -> String {
+    match configured.trim() {
+        "" => DEFAULT_PRUSASLICER.to_owned(),
+        command => command.to_owned(),
     }
-    detect_prusaslicer().context(
-        "PrusaSlicer not found; set its program path in the project settings (prusaslicer in edm-project.toml)",
-    )
+}
+
+/// Whether `program` is a path to a file or a name found on the `PATH`.
+fn program_exists(program: &str) -> bool {
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return path.is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|directory| directory.join(program).is_file())
+    })
 }
 
 pub fn detect_prusaslicer() -> Option<String> {
@@ -378,9 +390,13 @@ pub fn detect_prusaslicer() -> Option<String> {
 /// Starts PrusaSlicer on a file without waiting for it to exit.
 pub fn open_in_prusaslicer(project: &Project, file: &Path) -> Result<()> {
     ensure!(file.is_file(), "{} does not exist", file.display());
-    let command = resolve_prusaslicer(&project.config.prusaslicer)?;
+    let command = resolve_prusaslicer(&project.config.prusaslicer);
     let arguments = super::solidcraft::exec_arguments(&command);
     let (program, rest) = arguments.split_first().context("the PrusaSlicer command is empty")?;
+    ensure!(
+        program_exists(program),
+        "{program} not found; set the PrusaSlicer command in Settings (prusaslicer in edm-project.toml, default: {DEFAULT_PRUSASLICER})"
+    );
     super::solidcraft::spawn_detached(
         Command::new(program)
             .args(rest)
@@ -484,7 +500,7 @@ mod tests {
         let mut config = project.config.clone();
         config.prusaslicer = script.display().to_string();
         project.save_config(config)?;
-        assert_eq!(resolve_prusaslicer(&project.config.prusaslicer)?, script.display().to_string());
+        assert_eq!(resolve_prusaslicer(&project.config.prusaslicer), script.display().to_string());
         let model = mfg_checkout(&project, &number, &temp.path().join("print"))?;
         open_in_prusaslicer(&project, &model)?;
         for _ in 0..50 {
@@ -494,6 +510,28 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(fs::read_to_string(&marker)?.trim(), model.display().to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn the_flatpak_is_the_default_and_a_configured_command_wins() {
+        assert_eq!(resolve_prusaslicer(""), "flatpak run com.prusa3d.PrusaSlicer");
+        assert_eq!(resolve_prusaslicer("  "), DEFAULT_PRUSASLICER);
+        assert_eq!(resolve_prusaslicer(" /opt/PrusaSlicer.AppImage "), "/opt/PrusaSlicer.AppImage");
+    }
+
+    #[test]
+    fn a_missing_slicer_program_gives_a_clear_error() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut project, number) = part_with_3mf(temp.path())?;
+        let mut config = project.config.clone();
+        config.prusaslicer = temp.path().join("no-such-slicer").display().to_string();
+        project.save_config(config)?;
+        let model = mfg_checkout(&project, &number, &temp.path().join("print"))?;
+        let error = format!("{:#}", open_in_prusaslicer(&project, &model).unwrap_err());
+        assert!(error.contains("not found; set the PrusaSlicer command in Settings"), "{error}");
+        assert!(!program_exists("rust-edm-no-such-program"));
+        assert!(program_exists("sh"));
         Ok(())
     }
 }

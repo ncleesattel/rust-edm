@@ -350,6 +350,23 @@ if "--save" in args:
     }
 
     #[test]
+    fn imports_into_the_build_area_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let Some((project, step)) = fake_project(temp.path(), false)? else {
+            return Ok(());
+        };
+        let build = crate::core::build::build_project(&project)?;
+        let report = import_step(&build, &step, &ImportOptions::default(), |_, _, _| {})?;
+        let numbers: Vec<&str> = report.created.iter().map(|part| part.number.as_str()).collect();
+        assert_eq!(numbers, ["TEL-B0001", "TEL-B0002", "TEL-B0003", "TEL-B0004"]);
+        assert_eq!(report.top, ["TEL-B0004"]);
+        assert_eq!(build.list_parts()?.len(), 4);
+        assert!(project.list_parts()?.is_empty());
+        assert!(build.revision("TEL-B0004", "A.1")?.bom.iter().all(|entry| entry.number.starts_with("TEL-B")));
+        Ok(())
+    }
+
+    #[test]
     fn imports_only_the_chosen_subassembly() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let Some((project, step)) = fake_project(temp.path(), false)? else {

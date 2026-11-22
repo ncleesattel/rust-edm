@@ -18,6 +18,10 @@ pub struct ProjectConfig {
     /// PrusaSlicer command line for the manufacturing work folder; found automatically when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prusaslicer: String,
+    /// A Build area (`build/` of a project, see `core::build`): fixtures and holding devices
+    /// without release, revisions, manufacturing data or workspace check-out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub build: bool,
 }
 
 impl Default for ProjectConfig {
@@ -31,6 +35,7 @@ impl Default for ProjectConfig {
             user: String::new(),
             gpg_key: String::new(),
             prusaslicer: String::new(),
+            build: false,
         }
     }
 }
@@ -153,6 +158,87 @@ pub struct OrderItem {
     pub url: String,
     #[serde(default)]
     pub note: String,
+}
+
+/// The fixed groups of project-level documents shown on the Project tab; each is a folder in
+/// `docs/` (see `core::docs`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum DocCategory {
+    Specification,
+    TechnicalDocuments,
+    AnalysisReports,
+}
+
+impl DocCategory {
+    pub const ALL: [DocCategory; 3] = [
+        DocCategory::Specification,
+        DocCategory::TechnicalDocuments,
+        DocCategory::AnalysisReports,
+    ];
+
+    /// The folder name in `docs/`.
+    pub fn folder(self) -> &'static str {
+        match self {
+            DocCategory::Specification => "specification",
+            DocCategory::TechnicalDocuments => "technical-documents",
+            DocCategory::AnalysisReports => "analysis-reports",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            DocCategory::Specification => "Specification",
+            DocCategory::TechnicalDocuments => "Technical Documents",
+            DocCategory::AnalysisReports => "Analysis Reports",
+        }
+    }
+}
+
+impl std::str::FromStr for DocCategory {
+    type Err = String;
+
+    /// Accepts the folder name, the title or a short form (`spec`, `tech`, `analysis`).
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let value = value.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+        match value.as_str() {
+            "specification" | "specifications" | "spec" => Ok(DocCategory::Specification),
+            "technical-documents" | "technical" | "tech" | "docs" => Ok(DocCategory::TechnicalDocuments),
+            "analysis-reports" | "analysis" | "reports" => Ok(DocCategory::AnalysisReports),
+            _ => Err(format!(
+                "unknown document category {value}; use specification, technical-documents or analysis-reports"
+            )),
+        }
+    }
+}
+
+/// A project-level document (specification, technical document, analysis report) in
+/// `docs/<category>/`, recorded in its `docs.toml`. There are no revisions; replacing it keeps the
+/// older file in `.replaced/`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectDocument {
+    pub name: String,
+    pub sha256: String,
+    /// When this version was added (RFC 3339).
+    pub added: String,
+    pub user: String,
+    #[serde(default)]
+    pub note: String,
+    /// Older versions, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<ReplacedDocument>,
+}
+
+/// An older version of a [`ProjectDocument`], kept in `docs/<category>/.replaced/`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplacedDocument {
+    /// Its file name in `.replaced/`.
+    pub stored_as: String,
+    pub sha256: String,
+    /// When it was replaced (RFC 3339).
+    pub replaced: String,
+    /// Who replaced it.
+    pub user: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

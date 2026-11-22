@@ -3,8 +3,8 @@ use std::{path::PathBuf, process};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use rust_edm::core::{
-    ParentUpdate, PartKind, Project, ProjectConfig,
-    OrderItem, addenda,
+    DocCategory, ParentUpdate, PartKind, Project, ProjectConfig,
+    OrderItem, addenda, build, docs,
     demo::create_telescope_demo,
     manufacturing,
     external, slicer,
@@ -15,9 +15,75 @@ use rust_edm::core::{
     workspace::{
         add_to_workspace, checkin_report, checkout, default_view_dir, delete_part, new_assembly,
         open_read_only_view, read_manifest, release_configurations, remove_from_workspace,
-        save_baseline, select_revision, status,
+        save_baseline, select_revision, slug, status,
     },
 };
+
+#[derive(Subcommand)]
+enum DocCommand {
+    /// List the documents of a category
+    List { project: PathBuf, category: DocCategory },
+    /// Copy files into a category; names that are there already are refused (use replace)
+    Add {
+        project: PathBuf,
+        category: DocCategory,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Replace a document with a new file; the old one is kept in .replaced/
+    Replace {
+        project: PathBuf,
+        category: DocCategory,
+        name: String,
+        file: PathBuf,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Delete a document (moved to deleted/docs/)
+    Delete { project: PathBuf, category: DocCategory, name: String },
+}
+
+#[derive(Subcommand)]
+enum BuildCommand {
+    /// List the Build items (fixtures, protective plates, holding devices)
+    List { project: PathBuf },
+    /// Create a Build item from a SolidCraft file and optional documents
+    New {
+        project: PathBuf,
+        name: String,
+        #[arg(long, value_enum, default_value_t = Kind::Part)]
+        kind: Kind,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Import a STEP file into the Build area
+    Import {
+        project: PathBuf,
+        step: PathBuf,
+        #[arg(long)]
+        no_merge: bool,
+        /// Import only this product (sub-assembly or part) and what is below it
+        #[arg(long)]
+        subassembly: Option<String>,
+    },
+    /// Add files to a Build item or replace files of the same name (a .sc replaces its model)
+    Add {
+        project: PathBuf,
+        number: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Remove a file from a Build item
+    Remove { project: PathBuf, number: String, file: String },
+    /// Delete a Build item (moved to build/deleted/)
+    Delete { project: PathBuf, number: String },
+    /// Make the 3MF and ISO PNG previews of a Build item again
+    Previews { project: PathBuf, number: String },
+}
 
 #[derive(Parser)]
 #[command(
@@ -62,7 +128,7 @@ enum Command {
         user: Option<String>,
         #[arg(long)]
         gpg_key: Option<String>,
-        /// PrusaSlicer program (command line); empty finds it automatically
+        /// PrusaSlicer program (command line); empty means flatpak run com.prusa3d.PrusaSlicer
         #[arg(long)]
         prusaslicer: Option<String>,
         /// SolidCraft desktop application (command line); empty finds it through its .desktop entry
@@ -74,6 +140,18 @@ enum Command {
     },
     /// List the GPG secret keys that can sign release manifests
     GpgKeys,
+    /// Project documents: specification, technical-documents, analysis-reports (no release)
+    Doc {
+        #[command(subcommand)]
+        action: DocCommand,
+    },
+    /// The Build area (build/ of the project): items without release, edited in place
+    Build {
+        #[command(subcommand)]
+        action: BuildCommand,
+    },
+    /// Move a part (e.g. one tagged tool or rig) into the Build area; it is deleted here
+    MoveToBuild { project: PathBuf, number: String },
     /// Show the history log of a part
     History {
         project: PathBuf,
@@ -434,6 +512,81 @@ fn main() {
     }
 }
 
+fn run_build(action: BuildCommand) -> Result<()> {
+    let open = |project: &PathBuf| -> Result<Project> { build::build_project(&Project::open(project)?) };
+    match action {
+        BuildCommand::List { project } => {
+            let project = Project::open(project)?;
+            if !build::has_build(&project) {
+                println!("No Build area yet (it is created with the first item)");
+                return Ok(());
+            }
+            let build = build::build_project(&project)?;
+            for part in build.list_parts()? {
+                let kind = match part.kind {
+                    PartKind::Part => "part",
+                    PartKind::Assembly => "assembly",
+                };
+                let files = build.latest_revision(&part.number).map(|revision| revision.files.len()).unwrap_or(0);
+                println!("{:<12} {:<9} {} ({files} file(s))", part.number, kind, part.name);
+            }
+        }
+        BuildCommand::New { project, name, kind, description, files } => {
+            let build = open(&project)?;
+            let kind = match kind {
+                Kind::Part => PartKind::Part,
+                Kind::Assembly => PartKind::Assembly,
+            };
+            let stem = format!("{}_{}", build.next_part_number()?, slug(&name, "item"));
+            let part = build.create_part(&name, kind, &stem, &description, &files)?;
+            println!("Created Build item {} {}", part.number, part.name);
+        }
+        BuildCommand::Import { project, step, no_merge, subassembly } => {
+            let mut options = ImportOptions {
+                merge_identical: !no_merge,
+                root: None,
+            };
+            if let Some(name) = &subassembly {
+                let structure = read_structure(&step, &options)?;
+                options.root = Some(
+                    structure
+                        .find(name)
+                        .with_context(|| format!("no product called {name} in {}", step.display()))?,
+                );
+            }
+            let build = open(&project)?;
+            let report = import_step(&build, &step, &options, |index, count, name| {
+                println!("[{}/{count}] {name}", index + 1);
+            })?;
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
+            for part in &report.created {
+                println!("Created Build item {} {}", part.number, part.name);
+            }
+            println!("Top level: {}", report.top.join(", "));
+        }
+        BuildCommand::Add { project, number, files } => {
+            let revision = build::replace_files(&open(&project)?, &number, &files)?;
+            println!("Updated {number} ({} file(s))", revision.files.len());
+        }
+        BuildCommand::Remove { project, number, file } => {
+            build::remove_file(&open(&project)?, &number, &file)?;
+            println!("Removed {file} from {number}");
+        }
+        BuildCommand::Delete { project, number } => {
+            let target = open(&project)?.delete_part(&number)?;
+            println!("Deleted {number}; moved to {}", target.display());
+        }
+        BuildCommand::Previews { project, number } => {
+            let build = open(&project)?;
+            build::regenerate_previews(&build, &number)?;
+            println!("Generated previews in {}", build::item_dir(&build, &number)?.display());
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Init {
@@ -455,6 +608,7 @@ fn run() -> Result<()> {
                 user,
                 gpg_key,
                 prusaslicer: String::new(),
+                build: false,
             };
             Project::initialize(&project, config)?;
             println!("Initialized project at {}", project.display());
@@ -520,12 +674,54 @@ fn run() -> Result<()> {
             println!(
                 "prusaslicer {}",
                 if config.prusaslicer.is_empty() {
-                    slicer::detect_prusaslicer()
-                        .map_or("(not found)".to_owned(), |found| format!("(found: {found})"))
+                    format!(
+                        "(default: {}{})",
+                        slicer::DEFAULT_PRUSASLICER,
+                        slicer::detect_prusaslicer().map_or(String::new(), |found| format!("; found: {found}"))
+                    )
                 } else {
                     config.prusaslicer.clone()
                 }
             );
+        }
+        Command::Doc { action } => match action {
+            DocCommand::List { project, category } => {
+                let project = Project::open(project)?;
+                let documents = docs::documents(&project, category)?;
+                if documents.is_empty() {
+                    println!("No documents in {}", category.title());
+                }
+                for document in documents {
+                    let added = if document.added.is_empty() { "-".to_owned() } else { local_time(&document.added) };
+                    let replaced = match document.replaced.len() {
+                        0 => String::new(),
+                        count => format!(" (replaced {count}x)"),
+                    };
+                    println!("{:<40} {added}  {:<12} {}{replaced}", document.name, document.user, document.note);
+                }
+            }
+            DocCommand::Add { project, category, files, note } => {
+                let project = Project::open(project)?;
+                for document in docs::add_documents(&project, category, &files, &note)? {
+                    println!("Added {} to {}", document.name, category.title());
+                }
+            }
+            DocCommand::Replace { project, category, name, file, note } => {
+                let project = Project::open(project)?;
+                let document = docs::replace_document(&project, category, &name, &file, &note)?;
+                let old = document.replaced.last().map(|old| old.stored_as.clone()).unwrap_or_default();
+                println!("Replaced {} in {}; the old file is .replaced/{old}", document.name, category.title());
+            }
+            DocCommand::Delete { project, category, name } => {
+                let project = Project::open(project)?;
+                let target = docs::delete_document(&project, category, &name)?;
+                println!("Deleted {name}; moved to {}", target.display());
+            }
+        },
+        Command::Build { action } => run_build(action)?,
+        Command::MoveToBuild { project, number } => {
+            let item = build::move_to_build(&Project::open(project)?, &number)?;
+            println!("Moved {number} to Build as {} {}; the part was moved to deleted/", item.number, item.name);
         }
         Command::GpgKeys => {
             let keys = release::secret_keys()?;
