@@ -11,7 +11,7 @@ use rust_edm::core::{
     BomEntry, DocCategory, MfgRevision, OrderItem, ParentUpdate, Part, PartKind, Project,
     ProjectConfig, ProjectDocument, ReleaseItem, ReleaseOutcome, Revision, RevisionFile,
     RevisionState,
-    addenda, build, docs, external,
+    addenda, assembly_mesh, build, docs, external, freecad,
     manufacturing as mfg, slicer,
     history::local_time,
     release::{self, SignatureCheck, VerifyReport},
@@ -355,6 +355,9 @@ struct SettingsDialog {
     prusaslicer: String,
     /// What automatic detection finds.
     prusaslicer_found: Option<String>,
+    /// FreeCAD makes `model.3mf` when SolidCraft's export fails; its command line tool.
+    freecad_fallback: bool,
+    freecad_cli: String,
     /// `(fingerprint, user id)` of the secret keys gpg knows, or why they couldn't be listed.
     keys: Result<Vec<(String, String)>, String>,
     error: Option<String>,
@@ -1605,6 +1608,8 @@ impl EdmApp {
                     solidcraft_cli: project.config.solidcraft_cli.clone(),
                     prusaslicer: project.config.prusaslicer.clone(),
                     prusaslicer_found: slicer::detect_prusaslicer(),
+                    freecad_fallback: project.config.freecad_fallback,
+                    freecad_cli: project.config.freecad_cli.clone(),
                     keys: release::secret_keys().map_err(|error| format!("{error:#}")),
                     error: None,
                 });
@@ -3379,6 +3384,24 @@ impl EdmApp {
                         ui.label(egui::RichText::new(found).small().weak());
                     });
                     ui.end_row();
+                    ui.label("FreeCAD fallback");
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut dialog.freecad_fallback, "Make model.3mf with FreeCAD when SolidCraft's 3MF export fails or times out")
+                            .on_hover_text("Only for parts that are one imported STEP body; the Files tab marks such a model.3mf \"made with FreeCAD\"");
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(
+                                dialog.freecad_fallback,
+                                egui::TextEdit::singleline(&mut dialog.freecad_cli).hint_text(freecad::DEFAULT_FREECAD_CLI).desired_width(260.0),
+                            )
+                            .on_hover_text(format!("FreeCAD command line tool (FreeCADCmd) that runs headless; {} when empty", freecad::DEFAULT_FREECAD_CLI));
+                            if ui.add_enabled(dialog.freecad_fallback, egui::Button::new("Choose…")).clicked() {
+                                if let Some(path) = rfd::FileDialog::new().set_title("FreeCAD command line tool (FreeCADCmd)").pick_file() {
+                                    dialog.freecad_cli = path.display().to_string();
+                                }
+                            }
+                        });
+                    });
+                    ui.end_row();
                 });
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("With a key, every release signs its release manifest; gpg asks for your passphrase in its usual window. Without a key the release form is unsigned.").small());
@@ -3409,6 +3432,8 @@ impl EdmApp {
         config.user = dialog.user.trim().to_owned();
         config.gpg_key = dialog.gpg_key.trim().to_owned();
         config.prusaslicer = dialog.prusaslicer.trim().to_owned();
+        config.freecad_fallback = dialog.freecad_fallback;
+        config.freecad_cli = dialog.freecad_cli.trim().to_owned();
         config.solidcraft_app = dialog.solidcraft_app.trim().to_owned();
         config.solidcraft_cli = match dialog.solidcraft_cli.trim() {
             "" => ProjectConfig::default().solidcraft_cli,
@@ -5446,14 +5471,14 @@ fn bom_csv(lines: &[BomLine]) -> String {
     csv
 }
 
-/// The name of a revision file; STEP files also show their schema (AP203, AP214, AP242, …).
+/// The name of a revision file; STEP files also show their schema (AP203, AP214, AP242, …),
+/// and a 3MF that FreeCAD made instead of SolidCraft says so.
 fn file_name_label(ui: &mut egui::Ui, directory: &Path, file: &RevisionFile) {
-    match step_label(&directory.join(&file.name), &file.sha256) {
+    match file_remark(&directory.join(&file.name), &file.sha256) {
         Some((short, long)) => {
             ui.horizontal(|ui| {
                 ui.label(&file.name);
-                ui.label(egui::RichText::new(short).small().weak())
-                    .on_hover_text(format!("{long}; the original STEP geometry of the body"));
+                ui.label(egui::RichText::new(short).small().weak()).on_hover_text(long);
             });
         }
         None => {
@@ -5462,10 +5487,11 @@ fn file_name_label(ui: &mut egui::Ui, directory: &Path, file: &RevisionFile) {
     }
 }
 
-/// `(protocol, full label)` of a `.step`/`.stp` file, read once per content (SHA-256).
-fn step_label(path: &Path, sha256: &str) -> Option<(String, String)> {
+/// `(short, hover text)` remark of a file, read once per content (SHA-256): the schema of a
+/// `.step`/`.stp` file, or that a `.3mf` was made with FreeCAD or assembled from part meshes.
+fn file_remark(path: &Path, sha256: &str) -> Option<(String, String)> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(extension.as_str(), "step" | "stp") {
+    if !matches!(extension.as_str(), "step" | "stp" | "3mf") {
         return None;
     }
     thread_local! {
@@ -5477,9 +5503,23 @@ fn step_label(path: &Path, sha256: &str) -> Option<(String, String)> {
             .borrow_mut()
             .entry(key)
             .or_insert_with(|| {
+                if extension == "3mf" {
+                    if assembly_mesh::assembled_from_parts(path) {
+                        return Some((
+                            "assembled from part meshes".to_owned(),
+                            "SolidCraft's 3MF export of the assembly failed or timed out, so rust-edm placed its parts' model.3mf meshes as in the assembly".to_owned(),
+                        ));
+                    }
+                    return freecad::made_by_freecad(path).then(|| {
+                        (
+                            "made with FreeCAD".to_owned(),
+                            "SolidCraft's 3MF export failed or timed out, so FreeCAD meshed the imported STEP body".to_owned(),
+                        )
+                    });
+                }
                 step_schema(path).map(|schema| {
                     let short = schema.protocol.map_or_else(|| "STEP".to_owned(), |protocol| format!("STEP {protocol}"));
-                    (short, schema.label())
+                    (short, format!("{}; the original STEP geometry of the body", schema.label()))
                 })
             })
             .clone()

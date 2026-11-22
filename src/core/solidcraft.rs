@@ -9,6 +9,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
+use super::ProjectConfig;
+
 const DESKTOP_ENTRY: &str = "io.tangencylabs.solidcraft.desktop";
 
 /// Seconds a preview may take before SolidCraft is stopped, unless `EDM_PREVIEW_TIMEOUT` says
@@ -26,13 +28,13 @@ fn preview_timeout() -> Duration {
 
 /// Makes `model.3mf` and `iso.png` in `output_dir`; see [`generate_previews_to`].
 pub fn generate_previews(
-    cli: impl AsRef<Path>,
+    config: &ProjectConfig,
     model: impl AsRef<Path>,
     output_dir: impl AsRef<Path>,
 ) -> Result<Option<String>> {
     let output_dir = output_dir.as_ref();
     generate_previews_to(
-        cli,
+        config,
         model,
         output_dir.join("model.3mf"),
         output_dir.join("iso.png"),
@@ -40,20 +42,26 @@ pub fn generate_previews(
 }
 
 /// Makes the ISO image and then the 3MF mesh of `model`. An error means no image was made;
-/// `Ok(Some(problem))` that only the image was (the 3MF export failed or did not finish, and
-/// any old `model_3mf` is removed so it does not show outdated geometry).
+/// `Ok(Some(problem))` that something went wrong with the 3MF: when SolidCraft's export fails
+/// or does not finish, FreeCAD meshes the imported STEP body instead (if the project allows it,
+/// see [`super::freecad`]); when that is not possible either, `model_3mf` does not exist
+/// afterwards (an old one is removed so it does not show outdated geometry).
 pub fn generate_previews_to(
-    cli: impl AsRef<Path>,
+    config: &ProjectConfig,
     model: impl AsRef<Path>,
     model_3mf: impl AsRef<Path>,
     iso_png: impl AsRef<Path>,
 ) -> Result<Option<String>> {
+    let freecad = config
+        .freecad_fallback
+        .then(|| super::freecad::cli_command(&config.freecad_cli));
     previews_within(
-        cli.as_ref(),
+        Path::new(&config.solidcraft_cli),
         model.as_ref(),
         model_3mf.as_ref(),
         iso_png.as_ref(),
         preview_timeout(),
+        freecad,
     )
 }
 
@@ -63,6 +71,7 @@ fn previews_within(
     model_3mf: &Path,
     iso_png: &Path,
     timeout: Duration,
+    freecad: Option<&str>,
 ) -> Result<Option<String>> {
     run_within(
         cli,
@@ -89,11 +98,37 @@ fn previews_within(
         ],
         timeout,
     );
-    match mesh {
-        Ok(()) => Ok(None),
-        Err(error) => {
+    let Err(error) = mesh else {
+        return Ok(None);
+    };
+    let _ = fs::remove_file(model_3mf);
+    if super::assembly_mesh::is_assembly(model) {
+        return Ok(Some(match super::assembly_mesh::join_part_meshes(model, model_3mf) {
+            Ok(notes) if notes.is_empty() => format!(
+                "SolidCraft could not make model.3mf ({error:#}); rust-edm assembled it from the part meshes instead"
+            ),
+            Ok(notes) => format!(
+                "SolidCraft could not make model.3mf ({error:#}); rust-edm assembled it from the part meshes instead, leaving out {}",
+                notes.join("; ")
+            ),
+            Err(joined) => {
+                let _ = fs::remove_file(model_3mf);
+                format!("no model.3mf: {error:#}; could not assemble it from the part meshes: {joined:#}")
+            }
+        }));
+    }
+    let Some(freecad) = freecad else {
+        return Ok(Some(format!("no model.3mf: {error:#}")));
+    };
+    match super::freecad::mesh_imported_model(freecad, model, model_3mf, timeout) {
+        Ok(()) => Ok(Some(format!(
+            "SolidCraft could not make model.3mf ({error:#}); FreeCAD made it from the imported STEP body instead"
+        ))),
+        Err(fallback) => {
             let _ = fs::remove_file(model_3mf);
-            Ok(Some(format!("no model.3mf: {error:#}")))
+            Ok(Some(format!(
+                "no model.3mf: {error:#}; no FreeCAD fallback: {fallback:#}"
+            )))
         }
     }
 }
@@ -105,13 +140,31 @@ pub fn run(cli: &Path, arguments: &[&str]) -> Result<()> {
 }
 
 fn run_within(cli: &Path, arguments: &[&str], timeout: Duration) -> Result<()> {
-    let mut child = Command::new(cli)
-        .args(arguments)
+    let mut command = Command::new(cli);
+    command.args(arguments);
+    run_command_within(
+        command,
+        &format!("SolidCraft CLI {}", cli.display()),
+        "SolidCraft CLI",
+        arguments.first().copied().unwrap_or_default(),
+        timeout,
+    )
+}
+
+/// Runs `command` (stdout discarded, stderr kept for the error), stopping it after `timeout`.
+pub(crate) fn run_command_within(
+    mut command: Command,
+    starting: &str,
+    tool: &str,
+    step: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("starting SolidCraft CLI {}", cli.display()))?;
+        .with_context(|| format!("starting {starting}"))?;
     let mut stderr = child.stderr.take();
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
@@ -129,19 +182,14 @@ fn run_within(cli: &Path, arguments: &[&str], timeout: Duration) -> Result<()> {
             let _ = child.kill();
             let _ = child.wait();
             bail!(
-                "SolidCraft CLI did not finish `{}` within {} s and was stopped (EDM_PREVIEW_TIMEOUT sets the limit)",
-                arguments.first().copied().unwrap_or_default(),
+                "{tool} did not finish `{step}` within {} s and was stopped (EDM_PREVIEW_TIMEOUT sets the limit)",
                 timeout.as_secs()
             );
         }
         std::thread::sleep(Duration::from_millis(50));
     };
     let stderr = reader.join().unwrap_or_default();
-    ensure!(
-        status.success(),
-        "SolidCraft CLI failed: {}",
-        stderr.trim()
-    );
+    ensure!(status.success(), "{tool} failed: {}", stderr.trim());
     Ok(())
 }
 
@@ -466,12 +514,45 @@ mod tests {
         let (model_3mf, iso_png) = (temp.path().join("model.3mf"), temp.path().join("iso.png"));
         fs::write(&model_3mf, "old mesh")?;
         let started = Instant::now();
-        let problem = previews_within(&cli, &model, &model_3mf, &iso_png, Duration::from_millis(500))?;
+        let problem = previews_within(&cli, &model, &model_3mf, &iso_png, Duration::from_millis(500), None)?;
         assert!(started.elapsed() < Duration::from_secs(10), "the export was not stopped");
         let problem = problem.expect("the 3MF export is reported");
         assert!(problem.contains("did not finish `run`"), "{problem}");
         assert!(iso_png.is_file());
         assert!(!model_3mf.exists(), "an outdated model.3mf is removed");
+        // A modelled part (no imported STEP body) can't fall back on FreeCAD.
+        let freecad = crate::core::freecad::tests::write_fake_freecad(temp.path(), "FreeCAD")?;
+        let problem = previews_within(&cli, &model, &model_3mf, &iso_png, Duration::from_millis(500), freecad.to_str())?
+            .expect("reported");
+        assert!(problem.contains("no FreeCAD fallback"), "{problem}");
+        assert!(!model_3mf.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn freecad_meshes_an_imported_body_when_solidcraft_times_out() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cli = temp.path().join("solidcraft-cli");
+        fs::write(
+            &cli,
+            "#!/bin/sh\nif [ \"$1\" = snapshot ]; then echo png > \"$5\"; exit 0; fi\nexec sleep 30\n",
+        )?;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755))?;
+        let model = temp.path().join("model.sc");
+        fs::write(
+            &model,
+            crate::core::freecad::tests::sc_with(
+                r#"[{"type":"import","step_blob":"blobs/a.step"}]"#,
+                &[("blobs/a.step", "ISO-10303-21;")],
+            ),
+        )?;
+        let freecad = crate::core::freecad::tests::write_fake_freecad(temp.path(), "FreeCAD")?;
+        let (model_3mf, iso_png) = (temp.path().join("model.3mf"), temp.path().join("iso.png"));
+        let problem = previews_within(&cli, &model, &model_3mf, &iso_png, Duration::from_millis(500), freecad.to_str())?
+            .expect("the fallback is reported");
+        assert!(problem.contains("FreeCAD made it"), "{problem}");
+        assert!(iso_png.is_file());
+        assert!(crate::core::freecad::made_by_freecad(&model_3mf));
         Ok(())
     }
 

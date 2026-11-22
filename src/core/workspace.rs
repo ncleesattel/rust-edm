@@ -1222,12 +1222,18 @@ pub fn checkin_report(project: &Project, workspace: impl AsRef<Path>) -> Result<
             let preview_3mf = workspace.join(format!("{}_model.3mf", part.file_stem));
             let preview_png = workspace.join(format!("{}_iso.png", part.file_stem));
             match super::solidcraft::generate_previews_to(
-                &project.config.solidcraft_cli,
+                &project.config,
                 model_path,
                 &preview_3mf,
                 &preview_png,
             ) {
                 Ok(None) => {
+                    files.push((preview_3mf.clone(), "model.3mf".to_owned()));
+                    files.push((preview_png.clone(), "iso.png".to_owned()));
+                    generated_previews = Some(vec![("model.3mf", preview_3mf), ("iso.png", preview_png)]);
+                }
+                Ok(Some(problem)) if preview_3mf.is_file() => {
+                    eprintln!("warning: {}: {problem}", entry.number);
                     files.push((preview_3mf.clone(), "model.3mf".to_owned()));
                     files.push((preview_png.clone(), "iso.png".to_owned()));
                     generated_previews = Some(vec![("model.3mf", preview_3mf), ("iso.png", preview_png)]);

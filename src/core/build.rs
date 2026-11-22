@@ -56,6 +56,8 @@ pub fn build_project(project: &Project) -> Result<Project> {
     build.config.solidcraft_cli = parent.solidcraft_cli.clone();
     build.config.solidcraft_app = parent.solidcraft_app.clone();
     build.config.prusaslicer = parent.prusaslicer.clone();
+    build.config.freecad_cli = parent.freecad_cli.clone();
+    build.config.freecad_fallback = parent.freecad_fallback;
     build.config.user = parent.user.clone();
     build.config.gpg_key = parent.gpg_key.clone();
     Ok(build)

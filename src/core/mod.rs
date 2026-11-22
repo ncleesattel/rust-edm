@@ -1,8 +1,10 @@
 pub mod addenda;
 pub mod build;
+pub mod assembly_mesh;
 pub mod demo;
 pub mod docs;
 pub mod external;
+pub mod freecad;
 pub mod history;
 pub mod manufacturing;
 pub mod model;

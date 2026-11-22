@@ -18,6 +18,12 @@ pub struct ProjectConfig {
     /// PrusaSlicer command line for the manufacturing work folder; found automatically when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prusaslicer: String,
+    /// FreeCAD command line tool (`FreeCADCmd`) for the 3MF fallback; the flatpak when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub freecad_cli: String,
+    /// When SolidCraft's 3MF export fails or times out, let FreeCAD mesh the imported STEP body.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub freecad_fallback: bool,
     /// A Build area (`build/` of a project, see `core::build`): fixtures and holding devices
     /// without release, revisions, manufacturing data or workspace check-out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -35,9 +41,19 @@ impl Default for ProjectConfig {
             user: String::new(),
             gpg_key: String::new(),
             prusaslicer: String::new(),
+            freecad_cli: String::new(),
+            freecad_fallback: true,
             build: false,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn default_solidcraft_cli() -> String {

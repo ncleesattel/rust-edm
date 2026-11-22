@@ -1387,13 +1387,13 @@ impl Project {
             return;
         };
         match super::solidcraft::generate_previews(
-            &self.config.solidcraft_cli,
+            &self.config,
             directory.join(&model.name),
             directory,
         ) {
             Ok(problem) => {
                 if let Some(problem) = problem {
-                    eprintln!("warning: SolidCraft made only the ISO image, {problem}");
+                    eprintln!("warning: {problem}");
                 }
                 for name in ["model.3mf", "iso.png"] {
                     files.retain(|file| file.name != name);

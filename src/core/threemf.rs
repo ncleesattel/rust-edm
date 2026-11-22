@@ -20,9 +20,9 @@ pub struct Mesh {
 
 /// A 3MF affine transform, row-vector convention: `p' = [x y z 1] * M` with the 4×3 matrix
 /// stored as `m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32`.
-type Transform = [f32; 12];
+pub(crate) type Transform = [f32; 12];
 
-const IDENTITY: Transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+pub(crate) const IDENTITY: Transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
 
 fn apply(m: &Transform, p: [f32; 3]) -> [f32; 3] {
     [
@@ -33,7 +33,7 @@ fn apply(m: &Transform, p: [f32; 3]) -> [f32; 3] {
 }
 
 /// `inner` applied first, then `outer`.
-fn compose(inner: &Transform, outer: &Transform) -> Transform {
+pub(crate) fn compose(inner: &Transform, outer: &Transform) -> Transform {
     let mut result = [0.0; 12];
     for row in 0..4 {
         for col in 0..3 {
@@ -72,6 +72,26 @@ pub fn load_3mf(path: impl AsRef<Path>, triangle_limit: usize) -> Result<Mesh> {
         .clone();
     let model_file = archive.by_name(&model_name)?;
     parse_model(model_file, triangle_limit)
+}
+
+/// The `Application` metadata of a 3MF (who wrote it), read from the start of its model.
+pub fn application(path: impl AsRef<Path>) -> Option<String> {
+    let file = File::open(path.as_ref()).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let name = (0..archive.len())
+        .filter_map(|index| archive.name_for_index(index).map(str::to_owned))
+        .find(|name| name.to_ascii_lowercase().ends_with(".model"))?;
+    let entry = archive.by_name(&name).ok()?;
+    let mut head = Vec::new();
+    entry.take(4096).read_to_end(&mut head).ok()?;
+    let head = String::from_utf8_lossy(&head);
+    head.split("<metadata").skip(1).find_map(|metadata| {
+        let metadata = metadata.split("</metadata>").next().unwrap_or_default();
+        let (attributes, value) = metadata.split_once('>')?;
+        attributes
+            .contains("\"Application\"")
+            .then(|| value.trim().to_owned())
+    })
 }
 
 pub fn parse_model_xml(xml: &str, triangle_limit: usize) -> Result<Mesh> {

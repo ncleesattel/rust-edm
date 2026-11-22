@@ -137,6 +137,14 @@ enum Command {
         /// SolidCraft command line tool; empty means solidcraft-cli
         #[arg(long)]
         solidcraft_cli: Option<String>,
+        /// FreeCAD command line tool (FreeCADCmd) for the 3MF fallback; empty means
+        /// flatpak run --command=FreeCADCmd org.freecad.FreeCAD
+        #[arg(long)]
+        freecad_cli: Option<String>,
+        /// Let FreeCAD make model.3mf of an imported STEP body when SolidCraft's export fails or
+        /// times out (default true)
+        #[arg(long)]
+        freecad_fallback: Option<bool>,
     },
     /// List the GPG secret keys that can sign release manifests
     GpgKeys,
@@ -607,8 +615,7 @@ fn run() -> Result<()> {
                 solidcraft_app: solidcraft_app.or_else(detect_app).unwrap_or_default(),
                 user,
                 gpg_key,
-                prusaslicer: String::new(),
-                build: false,
+                ..ProjectConfig::default()
             };
             Project::initialize(&project, config)?;
             println!("Initialized project at {}", project.display());
@@ -621,6 +628,8 @@ fn run() -> Result<()> {
             prusaslicer,
             solidcraft_app,
             solidcraft_cli,
+            freecad_cli,
+            freecad_fallback,
         } => {
             let mut project = Project::open(project)?;
             let mut config = project.config.clone();
@@ -629,7 +638,15 @@ fn run() -> Result<()> {
                 || gpg_key.is_some()
                 || prusaslicer.is_some()
                 || solidcraft_app.is_some()
-                || solidcraft_cli.is_some();
+                || solidcraft_cli.is_some()
+                || freecad_cli.is_some()
+                || freecad_fallback.is_some();
+            if let Some(command) = freecad_cli {
+                config.freecad_cli = command.trim().to_owned();
+            }
+            if let Some(fallback) = freecad_fallback {
+                config.freecad_fallback = fallback;
+            }
             if let Some(command) = solidcraft_app {
                 config.solidcraft_app = command.trim().to_owned();
             }
@@ -681,6 +698,18 @@ fn run() -> Result<()> {
                     )
                 } else {
                     config.prusaslicer.clone()
+                }
+            );
+            println!(
+                "freecad_fallback {}",
+                if config.freecad_fallback { "on (FreeCAD makes model.3mf when SolidCraft can't)" } else { "off" }
+            );
+            println!(
+                "freecad_cli {}",
+                if config.freecad_cli.is_empty() {
+                    format!("(default: {})", rust_edm::core::freecad::DEFAULT_FREECAD_CLI)
+                } else {
+                    config.freecad_cli.clone()
                 }
             );
         }
@@ -1271,6 +1300,14 @@ fn run() -> Result<()> {
                             .map_or_else(|| "STEP (no schema in the header)".to_owned(), |schema| schema.label());
                         println!("    {}  {schema}", file.name);
                     }
+                    if lower.ends_with(".3mf") && rust_edm::core::freecad::made_by_freecad(directory.join(&file.name)) {
+                        println!("    {}  made with FreeCAD (SolidCraft's 3MF export failed)", file.name);
+                    }
+                    if lower.ends_with(".3mf")
+                        && rust_edm::core::assembly_mesh::assembled_from_parts(directory.join(&file.name))
+                    {
+                        println!("    {}  assembled from part meshes (SolidCraft's 3MF export failed)", file.name);
+                    }
                 }
                 for item in addenda::addenda(&project, &number, &revision.id)? {
                     let note = if item.note.is_empty() {
@@ -1448,7 +1485,7 @@ fn run() -> Result<()> {
                 .iter()
                 .find(|f| f.name.ends_with(".sc"))
                 .context("revision has no .sc model")?;
-            if let Some(problem) = generate_previews(&project.config.solidcraft_cli, dir.join(&model.name), &dir)? {
+            if let Some(problem) = generate_previews(&project.config, dir.join(&model.name), &dir)? {
                 eprintln!("warning: {problem}");
             }
             println!("Generated previews in {}", dir.display());
