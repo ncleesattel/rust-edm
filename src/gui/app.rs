@@ -1989,12 +1989,6 @@ impl EdmApp {
                         );
                     });
                 });
-                ribbon::group(ui, "Check in", |ui| {
-                    push(
-                        ribbon::large_button(ui, Icon::CheckIn, "Check in", on.workspace, "Store changed files and register new SolidCraft files as parts"),
-                        Action::CheckIn,
-                    );
-                });
                 ribbon::group(ui, "Baselines", |ui| {
                     push(
                         ribbon::large_button(ui, Icon::Baseline, "Save baseline", on.workspace, "Freeze the revisions in the current workspace under a name"),
@@ -2069,6 +2063,10 @@ impl EdmApp {
                     push(
                         ribbon::large_button(ui, Icon::CheckOut, "Check out", on.part && !on.checked_out_here, "Copy the part and its children to the workspace and lock it for editing"),
                         Action::CheckOut,
+                    );
+                    push(
+                        ribbon::large_button(ui, Icon::CheckIn, "Check in", on.workspace, "Store changed files and register new SolidCraft files as parts"),
+                        Action::CheckIn,
                     );
                     push(
                         ribbon::large_button(ui, Icon::AddToWorkspace, "Add to workspace", on.part, "Copy the part to the workspace without locking it, e.g. to use it in a new assembly"),

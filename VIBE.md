@@ -434,8 +434,8 @@ If `solidcraft-cli` is missing or fails, previews are skipped with a warning. Th
 ### 8.2 Ribbon
 
 Five tabs (`RibbonTab`), each with labelled groups of large icon buttons, following the flow project -> design -> make -> build:
-- **Project**: New, Open, Refresh | Documents (Add, Replace, Delete, Open folder; see 5.13) | Workspace (Set workspace, Configuration, Open folder, Status) | Check in | Save baseline | Settings, and the current workspace
-- **Design** (engineering): New part, New assembly, Import STEP | Add files, Add after release, Revise, Roll back, Release, Update parts, Move to Build | Workspace (Check out, Add to workspace, Remove from workspace; here because parts are only listed on Design/Make) | Other projects (Use from project, Switch release, Sync states) | Delete | Open in SolidCraft
+- **Project**: New, Open, Refresh | Documents (Add, Replace, Delete, Open folder; see 5.13) | Workspace (Set workspace, Configuration, Open folder, Status) | Save baseline | Settings, and the current workspace
+- **Design** (engineering): New part, New assembly, Import STEP | Add files, Add after release, Revise, Roll back, Release, Update parts, Move to Build | Workspace (Check out, Check in, Add to workspace, Remove from workspace; here because parts are only listed on Design/Make) | Other projects (Use from project, Switch release, Sync states) | Delete | Open in SolidCraft
 - **Make** (manufacturing & procuring): New mfg revision, Add files, Order items, Open in PrusaSlicer, Check in, Work folder, Release, Revise, Verify, Mfg release form, Add after release (see 5.12)
 - **Build** (building aids, no release): New part, Import STEP | Add / replace files, Delete | Open in SolidCraft, Regenerate previews, Open folder (see 5.14)
 - **View**: ISO image, Interactive 3D, Reset view (on the Design/Make part or the Build item shown), Export BOM (CSV), Release form, Verify
