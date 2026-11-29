@@ -2,7 +2,7 @@
   <title>Revision lifecycle</title>
   <rect width="1120" height="470" fill="#f4f7f6"/>
   <text x="36" y="36" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="22" font-weight="700" fill="#102824">Revisions</text>
-  <text x="36" y="60" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="15" fill="#3e524c">A letter is a revision. The number after the dot is an iteration while that revision is in work.</text>
+  <text x="36" y="60" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="15" fill="#3e524c">A letter is a revision. Until the first release, check-in overwrites A.1. After a revise, check-ins give B.2, B.3.</text>
 
   <rect x="28" y="84" width="176" height="128" rx="12" fill="#fff7ed" stroke="#c2410c"/>
   <text x="116" y="120" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="26" font-weight="700" fill="#102824">A.1</text>
@@ -14,16 +14,16 @@
   <text x="242" y="134" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#006858">check in</text>
 
   <rect x="292" y="84" width="176" height="128" rx="12" fill="#fff7ed" stroke="#c2410c"/>
-  <text x="380" y="120" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="26" font-weight="700" fill="#102824">A.2</text>
+  <text x="380" y="120" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="26" font-weight="700" fill="#102824">A.1</text>
   <text x="380" y="146" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#c2410c">In work</text>
-  <text x="380" y="172" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">Same letter, next number</text>
+  <text x="380" y="172" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">Overwritten in place</text>
 
   <line x1="468" y1="148" x2="532" y2="148" stroke="#006858" stroke-width="2"/>
   <polygon points="532,142 544,148 532,154" fill="#006858"/>
   <text x="506" y="134" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#006858">release</text>
 
   <rect x="556" y="84" width="176" height="128" rx="12" fill="#f0fdf4" stroke="#166534"/>
-  <text x="644" y="120" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="26" font-weight="700" fill="#102824">A.2</text>
+  <text x="644" y="120" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="26" font-weight="700" fill="#102824">A.1</text>
   <text x="644" y="146" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#166534">Released</text>
   <text x="644" y="172" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">Read-only on disk</text>
 
@@ -34,7 +34,7 @@
   <rect x="820" y="84" width="176" height="128" rx="12" fill="#fff7ed" stroke="#c2410c"/>
   <text x="908" y="120" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="26" font-weight="700" fill="#102824">B.1</text>
   <text x="908" y="146" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="14" font-weight="700" fill="#c2410c">In work</text>
-  <text x="908" y="172" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">Next letter, files copied</text>
+  <text x="908" y="172" text-anchor="middle" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#3e524c">Next letter; then B.2, B.3</text>
 
   <rect x="28" y="224" width="520" height="108" rx="12" fill="#ffffff" stroke="#d5e3de"/>
   <text x="48" y="254" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="15" font-weight="700" fill="#102824">Roll back</text>

@@ -6,9 +6,84 @@ Rust EDM keeps the parts, assemblies, drawings and manufacturing files of a [Sol
 
 The project is a folder of files. Metadata is TOML next to the CAD files, so the folder can be copied, backed up, or kept in git.
 
-You need SolidCraft, both the desktop app and `solidcraft-cli`. PrusaSlicer is optional and is used for the manufacturing round trip. A GPG key is optional and is used to sign a release.
+You need SolidCraft, both the desktop app and `solidcraft-cli`. Everything else is optional:
 
-The pictures below are the built-in telescope demo (`edm demo`).
+- **FreeCAD** (the `org.freecad.FreeCAD` Flatpak) makes a part's `model.3mf` when SolidCraft's mesh export fails or times out.
+- **PrusaSlicer** is used for the manufacturing round trip.
+- **A GPG key** signs a release.
+
+The walkthrough below uses `examples/RC10_ Secondary.step`. The screenshots further down are from the built-in telescope demo (`edm demo`).
+
+## Walkthrough: a STEP file to a released assembly
+
+![ISO preview of the RC10 secondary mirror assembly, imported from examples/RC10_ Secondary.step](docs/images/rc10-secondary.png)
+
+`RC10_ Secondary.step` is the secondary mirror unit of a 10" RC telescope, exported from Fusion 360 as AP214. It holds **one product with ten solid bodies** and no assembly structure. Rust EDM splits such a multi-body part into a sub-assembly with one part per body. The commands assume `edm` is installed (`cargo install --path .`); otherwise use `cargo run --bin edm --`.
+
+```console
+$ edm init Mirror --name "RC10 Mirror" --prefix RC --digits 4
+$ edm import-step Mirror "examples/RC10_ Secondary.step" --dry-run
+10 Zoll RC Secondary ×1 (assembly)
+  SecondaryMirror ×1 (part)
+  Mirrorholder ×1 (part)
+  Spider ×1 (part)
+  Vane1 ×1 (part)
+  ...
+  Attach4 ×1 (part)
+10 part(s) and 1 assembly(ies)
+
+$ edm import-step Mirror "examples/RC10_ Secondary.step"
+[3/11] SecondaryMirror, Mirrorholder, Vane3, Vane4, Attach2, Attach3
+...
+Created RC-0001 SecondaryMirror
+...
+Created RC-0011 10 Zoll RC Secondary
+Top level: RC-0011
+```
+
+The import runs several SolidCraft jobs at once. On a desktop CPU it takes about 7 s, against about 20 s one body after another. Each body part gets `model.sc`, `iso.png`, `model.3mf` and its own original geometry as `model.step`:
+
+```console
+$ edm show Mirror RC-0001
+RC-0001 — SecondaryMirror (Part)
+Body of 10 Zoll RC Secondary (imported from RC10_ Secondary.step)
+  A.1 InWork  4 file(s)  Initial revision
+    model.step  STEP AP214 (AUTOMOTIVE_DESIGN)
+```
+
+Keep the original file as a project document, so you can import it again once the import filters improve:
+
+```console
+$ edm doc add Mirror source "examples/RC10_ Secondary.step"
+Added RC10_ Secondary.step to Source
+```
+
+Check out, edit in SolidCraft, check in. The parts have not been released yet, so check-in overwrites `A.1`. The workspace is empty afterwards, apart from its `.edm/` folder:
+
+```console
+$ edm checkout Mirror RC-0011 ws
+Checked out 11 part(s) into ws
+$ edm status ws
+Workspace is clean
+$ edm checkin Mirror ws
+Checked in RC-0001 A.1
+...
+Removed from the workspace: RC-0011, RC-0001, ..., RC-0010
+```
+
+Release the whole tree and verify it:
+
+```console
+$ edm release Mirror RC-0011 A.1 --with-children
+Released RC-0011 A.1
+Release form: Mirror/parts/RC-0011/A.1/release-form.pdf
+Manifest:     Mirror/parts/RC-0011/A.1/release-manifest.toml
+Signature:    Not signed (no GPG key set for the project)
+$ edm verify Mirror RC-0011 A.1
+RC-0011 A.1: 43 files of 11 revisions match the release manifest; not signed
+```
+
+All of this is also in the window. **Import STEP** is on the Design tab, **Add** under Source is on the Project tab, and **Check out**, **Check in** and **Release** are on Design.
 
 ## Check out, edit, check in
 
@@ -16,15 +91,24 @@ The pictures below are the built-in telescope demo (`edm demo`).
 
 Check-out copies the part and every part it uses into one flat folder, and locks each of them. Inside the models, links are rewritten from revision paths such as `../../TEL-0001/A.1/model.sc` to flat workspace names such as `TEL-0001_tube.sc`. That is the file SolidCraft opens.
 
-Check-in hashes every file. An unchanged part is unlocked and left where it is. A changed part is stored as the next iteration, so `A.1` becomes `A.2`. A new `.sc` file in the workspace becomes a new part. Assemblies that still point at the older revision get a new revision as well, with their links and previews brought up to date, so the tree you are working on stays consistent. A released revision is never rewritten. "Latest released" keeps the tree you released.
+Check-in hashes every file. A changed part is stored (see [Revisions](#revisions)), and a new `.sc` file in the workspace becomes a new part. Assemblies that still point at the older revision are brought up to date, with their links and previews, so the tree you are working on stays consistent. A released revision is never rewritten. "Latest released" keeps the tree you released.
 
-`solidcraft-cli` writes `iso.png` and `model.3mf` beside the model when a part is created or checked in. If the CLI is missing, the part is still stored and the preview is skipped.
+After a successful check-in, the parts are unlocked and their files are removed from the workspace, so it can't hold outdated copies. Files that Rust EDM doesn't track stay there and are listed. **Wipe workspace** (Design tab, `edm wipe-workspace`) empties a workspace before a check-out. It first lists changes that were never checked in and asks before it discards them. Close SolidCraft before either one.
+
+`solidcraft-cli` writes `iso.png` and `model.3mf` beside the model when a part is created or checked in. Each preview step stops after 2 minutes (`EDM_PREVIEW_TIMEOUT`). If SolidCraft's 3MF export fails, times out or leaves out a body, there are two fallbacks:
+
+- **A part imported from STEP:** FreeCAD meshes its STEP body. The Files tab marks the file "made with FreeCAD".
+- **An assembly:** the assembly's 3MF is built from its parts' meshes, placed as in the assembly. The Files tab marks it "assembled from part meshes".
+
+If the CLI is missing, the part is still stored and the preview is skipped.
 
 ## Revisions
 
-![A.1 in work, check in to A.2, release, then revise to B.1. Roll back and files added after release leave the released files unchanged](docs/images/revisions.svg)
+![A.1 in work, check in overwrites A.1, release, then revise to B.1. Roll back and files added after release leave the released files unchanged](docs/images/revisions.svg)
 
-`A.1` is the first save. Further check-ins while that revision is in work become `A.2`, `A.3`, and so on. Release freezes the revision: the files are made read-only, and the revision you released gains a manifest and a PDF release form. Revise starts the next letter, `B.1`, as a new in-work copy.
+`A.1` is the first save. Until the part's first release, check-ins, assembly updates and roll backs overwrite `A.1` in place. The history log still records each one. If a saved baseline names `A.1`, it stays frozen and the check-in makes `A.2` instead. Release freezes the revision: the files are made read-only, and the revision you released gains a manifest and a PDF release form. Revise starts the next letter, `B.1`, as a new in-work copy, and check-ins after that make `B.2`, `B.3`, and so on.
+
+Because there are no old iterations before a release, a sub-assembly you removed from an unreleased assembly can be deleted. Deleting an assembly can also delete the parts it contains (`--with-contents`). Parts that another assembly uses or a baseline names are kept.
 
 An assembly can be released when every part under it is released. The Release button can release that whole tree in one step. A checked-out or obsolete part blocks the release.
 
@@ -38,9 +122,9 @@ The ribbon has five tabs: **Project**, **Design**, **Make**, **Build**, and **Vi
 
 ![Project tab: specification, technical documents and analysis reports, plus the workspace and the configuration](docs/images/project.png)
 
-The Project tab holds documents that belong to the job rather than to one part: Specification, Technical documents, and Analysis reports. They have no revisions and no release. Replacing a document keeps the previous file.
+The Project tab holds documents that belong to the job rather than to one part: Specification, Technical documents, Analysis reports, and Source. Source is for the original `.step`, `.3fz` or other CAD files, kept for a later re-import. Documents have no revisions and no release. Replacing a document keeps the previous file. Each category and each document has an **Open folder** button, for files that no app on your system opens.
 
-This tab is also where you choose the workspace folder, see whether it is clean, check the workspace in, and save a baseline. A baseline freezes which revision each part in the workspace was on, under a name you choose. The configuration control (Latest, Latest released, a named release, or a baseline) is on this tab and again above the parts list. The structure, the bill of materials and the viewer all follow it.
+This tab is also where you choose the workspace folder, see whether it is clean, and save a baseline; Check out, Check in and Wipe workspace are on the Design tab. A baseline freezes which revision each part in the workspace was on, under a name you choose. The configuration control (Latest, Latest released, a named release, or a baseline) is on this tab and again above the parts list. The structure, the bill of materials and the viewer all follow it.
 
 ### Design
 
@@ -92,7 +176,7 @@ A test report or a signed drawing can arrive after the release. Add after releas
 
 ![Build tab: drilling fixture TEL-B0001, with no release, edited in place](docs/images/build.png)
 
-Build is for the things that help you make the part: drilling fixtures, protective plates, holding devices. They live in `build/` inside the project and are numbered from the project prefix, such as `TEL-B0001`. They have no release and no manufacturing data. You edit the model in place, in SolidCraft, and regenerate the preview after saving. STEP import works here too.
+Build is for the things that help you make the part: drilling fixtures, protective plates, holding devices. They live in `build/` inside the project and are numbered from the project prefix, such as `TEL-B0001`. They have no release and no manufacturing data. You edit the model in place, in SolidCraft, and regenerate the preview after saving. STEP import, the Structure/List views and delete with contents work here too. **Move to Build** on the Design tab moves an existing part here.
 
 ## On disk
 
@@ -107,6 +191,7 @@ Telescope/
         model.sc                   # always this name inside the project
         model.3mf
         iso.png
+        model.step                 # original STEP body, when imported
       addenda/A.1/                 # files added after the release
     TEL-0006/                      # bolt
       mfg/M1.1/                    # manufacturing revision
@@ -119,6 +204,7 @@ Telescope/
     specification/
     technical-documents/
     analysis-reports/
+    source/                        # original STEP / 3FZ files
   build/                           # fixtures and other build items
   deleted/                         # removed parts, numbers never reused
 
@@ -149,6 +235,11 @@ A released part or assembly from another Rust EDM project can be used in this on
 
 Import STEP reads the assembly structure and creates a part for each distinct component and an assembly for each sub-assembly, placed as in the file. Repeated copies of the same part, including a mirrored copy of a symmetric part such as a screw, become one part with a quantity. You can import a single sub-assembly instead of the whole file. The import needs `solidcraft-cli`, because each body is brought in through SolidCraft.
 
+- **Multi-body parts** (common in Fusion 360 exports, such as the examples in `examples/`) become a sub-assembly with one part per body, named after the body. Turn this off with the import window's checkbox or `--no-split`.
+- **The original geometry** of each body is kept as `model.step`. The Files tab shows its version (AP203, AP214, AP242).
+- **Parallel jobs:** parts are made side by side, then assemblies level by level. The default is the number of CPU cores, at most 6. Change it in Settings ("STEP import jobs"), with `edm settings --import-jobs N` or with `EDM_IMPORT_JOBS`. `1` imports one part after another.
+- **Failures:** if one part fails, nothing is stored and no part numbers are used up.
+
 ## Run it
 
 ```bash
@@ -170,7 +261,9 @@ cargo run --bin edm -- demo ~/edm/Telescope
 
 `init` creates an empty project. `demo` fills it with the telescope used in the pictures above, and it needs `solidcraft-cli` on `PATH` (or pass `--solidcraft` to `init`). Part numbers in that demo are `TEL-0001` through `TEL-0008`.
 
-Settings, in the Project tab, store your name for the history and the release forms, the GPG key, and the commands used to launch SolidCraft and PrusaSlicer. An empty PrusaSlicer command means the Flatpak command above.
+Settings, in the Project tab, store your name for the history and the release forms, the GPG key, the commands used to launch SolidCraft, PrusaSlicer and FreeCAD, the FreeCAD fallback switch, and the number of STEP import jobs. An empty SolidCraft app command finds the installed SolidCraft each time, so updates are picked up. An empty PrusaSlicer command means `flatpak run com.prusa3d.PrusaSlicer`, and an empty FreeCAD command means `flatpak run --command=FreeCADCmd org.freecad.FreeCAD`.
+
+The `examples/` folder holds STEP files for trying the import: `RC10_ Secondary.step`, `Blendrohr.step` and `Basisplatte_Fuellung.step` are multi-body parts, and `Spiegelhalter_Spiegel_Assy.step` is an assembly.
 
 ## Command line
 
@@ -182,18 +275,23 @@ Settings, in the Project tab, store your name for the history and the release fo
 | `demo` | Build the telescope demo |
 | `list` | Parts, with the revision a configuration selects |
 | `show` | One part: revisions, files, bill of materials |
-| `checkout` / `checkin` | Workspace round trip |
+| `checkout` / `checkin` | Workspace round trip; check-in empties the workspace |
 | `status` | What changed in a workspace |
+| `wipe-workspace --yes` | Empty a workspace; without `--yes` it only lists what would go |
+| `delete --with-contents` | Delete a part, or an assembly with the parts only it uses |
 | `release --with-children` | Release a part, or a whole assembly tree |
 | `revise` | Start the next letter |
 | `roll-back` | Copy an older revision forward |
-| `import-step` | Import a STEP assembly, or one sub-assembly |
+| `import-step` | Import a STEP assembly, or one sub-assembly (`--dry-run`, `--no-split`) |
+| `preview` | Make the 3MF and ISO PNG again |
 | `use-from` / `use-release` | Use a part owned by another project |
 | `where-used` | Assemblies that use a part |
 | `mfg-new`, `mfg-add`, `mfg-release` | Manufacturing files and their release |
 | `mfg-checkout` / `mfg-checkin` | PrusaSlicer work folder |
-| `doc` | Project documents |
+| `doc` | Project documents: `list`, `add`, `replace`, `delete`, `path` |
 | `build` | Fixtures and other build items |
+| `move-to-build` | Move a Design part into Build |
+| `settings` | Tool commands, GPG key, FreeCAD fallback, import jobs |
 | `verify` | Check a release against its manifest and signature |
 
 Paths and flags are in `edm <command> --help`. The project folder is the first argument of almost every command.
@@ -204,8 +302,12 @@ Paths and flags are in `edm <command> --help`. The project folder is the first a
 - The 3D view draws the exported mesh on the CPU. It is a preview.
 - Standard parts are ordinary parts. There is no separate fastener library.
 - Git is left to you. The folder is plain files, and large `.sc` and `.3mf` files are easier to version with Git LFS.
-- STEP import reads the usual assembly structure (AP203, AP214 and AP242). A mirrored placement is put at the origin, with a warning. A mirrored copy of a symmetric part is merged with the original.
+- STEP import reads the usual assembly structure (AP203, AP214 and AP242). A mirrored placement is put at the origin, with a warning. A mirrored copy of a symmetric part is merged with the original. Identical bodies of a multi-body part are not merged yet.
+- The FreeCAD fallback only covers parts that are one imported STEP body. FreeCAD is not a full CAD alternative to SolidCraft here.
+- Before the first release, overwritten iterations are gone. Save a baseline to freeze a pre-release state.
 
-## Icons
+## License
 
-The ribbon icons are [Tabler Icons](https://github.com/tabler/tabler-icons), MIT, recoloured. See `assets/icons/LICENSE`.
+Rust EDM is released under the [MIT License](LICENSE).
+
+The ribbon icons are [Tabler Icons](https://github.com/tabler/tabler-icons), MIT, recoloured. See `assets/icons/LICENSE`. The STEP files in `examples/` are sample models for trying the import.

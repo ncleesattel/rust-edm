@@ -43,6 +43,6 @@
 
   <rect x="36" y="302" width="1048" height="100" rx="12" fill="#ffffff" stroke="#d5e3de"/>
   <text x="56" y="332" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="15" font-weight="700" fill="#006858">Check in</text>
-  <text x="56" y="358" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="14" fill="#102824">Each file is compared with the hash stored at check-out. A changed part is stored as the next iteration, A.1 then A.2.</text>
-  <text x="56" y="380" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="14" fill="#102824">Assemblies that still point at the old revision get a new revision too, so the tree stays consistent. Released revisions are left untouched.</text>
+  <text x="56" y="358" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="14" fill="#102824">Each file is compared with the hash stored at check-out. A changed part is stored: A.1 is overwritten until released, then B.2.</text>
+  <text x="56" y="380" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="14" fill="#102824">Assemblies that still point at the old revision get a new revision too, so the tree stays consistent. The workspace is emptied afterwards.</text>
 </svg>

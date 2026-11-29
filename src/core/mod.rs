@@ -24,4 +24,4 @@ pub use model::{
     PartKind, PartOrigin, ProjectConfig, ProjectDocument, ReplacedDocument, Revision,
     RevisionFile, RevisionState,
 };
-pub use project::{ParentUpdate, Project, ReleaseItem, ReleaseOutcome};
+pub use project::{DeleteTreePlan, ParentUpdate, Project, ReleaseItem, ReleaseOutcome};

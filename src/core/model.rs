@@ -193,13 +193,16 @@ pub enum DocCategory {
     Specification,
     TechnicalDocuments,
     AnalysisReports,
+    /// Original CAD sources (`.3fz`, `.step`, …) kept for a later re-import.
+    Source,
 }
 
 impl DocCategory {
-    pub const ALL: [DocCategory; 3] = [
+    pub const ALL: [DocCategory; 4] = [
         DocCategory::Specification,
         DocCategory::TechnicalDocuments,
         DocCategory::AnalysisReports,
+        DocCategory::Source,
     ];
 
     /// The folder name in `docs/`.
@@ -208,6 +211,7 @@ impl DocCategory {
             DocCategory::Specification => "specification",
             DocCategory::TechnicalDocuments => "technical-documents",
             DocCategory::AnalysisReports => "analysis-reports",
+            DocCategory::Source => "source",
         }
     }
 
@@ -216,6 +220,7 @@ impl DocCategory {
             DocCategory::Specification => "Specification",
             DocCategory::TechnicalDocuments => "Technical Documents",
             DocCategory::AnalysisReports => "Analysis Reports",
+            DocCategory::Source => "Source",
         }
     }
 }
@@ -223,15 +228,16 @@ impl DocCategory {
 impl std::str::FromStr for DocCategory {
     type Err = String;
 
-    /// Accepts the folder name, the title or a short form (`spec`, `tech`, `analysis`).
+    /// Accepts the folder name, the title or a short form (`spec`, `tech`, `analysis`, `src`).
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let value = value.trim().to_ascii_lowercase().replace([' ', '_'], "-");
         match value.as_str() {
             "specification" | "specifications" | "spec" => Ok(DocCategory::Specification),
             "technical-documents" | "technical" | "tech" | "docs" => Ok(DocCategory::TechnicalDocuments),
             "analysis-reports" | "analysis" | "reports" => Ok(DocCategory::AnalysisReports),
+            "source" | "sources" | "src" => Ok(DocCategory::Source),
             _ => Err(format!(
-                "unknown document category {value}; use specification, technical-documents or analysis-reports"
+                "unknown document category {value}; use specification, technical-documents, analysis-reports or source"
             )),
         }
     }

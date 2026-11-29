@@ -615,6 +615,9 @@ mod tests {
         let cell_copy = workspace.join("MIR-0002_cell.sc");
         assert!(fs::metadata(&cell_copy)?.permissions().readonly());
         assert!(checkin(&telescope, &workspace)?.is_empty());
+        // The check-in emptied the workspace; check out again to try editing the copy.
+        assert!(!cell_copy.exists());
+        checkout(&telescope, &top.number, &workspace, "latest")?;
         set_writable(&cell_copy, true)?;
         write_sc(&cell_copy, r#"{"edited":true}"#)?;
         let error = format!("{:#}", checkin(&telescope, &workspace).unwrap_err());

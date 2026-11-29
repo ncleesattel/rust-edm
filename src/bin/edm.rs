@@ -13,9 +13,9 @@ use rust_edm::core::{
     solidcraft::{detect_app, generate_previews, open_in_app, resolve_app},
     step_import::{ImportOptions, import_step, read_structure, selected_structure},
     workspace::{
-        add_to_workspace, checkin_report, checkout, default_view_dir, delete_part, new_assembly,
+        add_to_workspace, checkin_report, checkout, default_view_dir, delete_part, delete_tree, new_assembly,
         open_read_only_view, read_manifest, release_configurations, remove_from_workspace,
-        save_baseline, select_revision, slug, status,
+        save_baseline, select_revision, slug, status, wipe_preview, wipe_workspace,
     },
 };
 
@@ -43,6 +43,8 @@ enum DocCommand {
     },
     /// Delete a document (moved to deleted/docs/)
     Delete { project: PathBuf, category: DocCategory, name: String },
+    /// Print the folder of a category (created if missing), e.g. to open it in a file manager
+    Path { project: PathBuf, category: DocCategory, name: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -83,7 +85,13 @@ enum BuildCommand {
     /// Remove a file from a Build item
     Remove { project: PathBuf, number: String, file: String },
     /// Delete a Build item (moved to build/deleted/)
-    Delete { project: PathBuf, number: String },
+    Delete {
+        project: PathBuf,
+        number: String,
+        /// Also delete the parts the assembly contains (parts used elsewhere stay)
+        #[arg(long)]
+        with_contents: bool,
+    },
     /// Make the 3MF and ISO PNG previews of a Build item again
     Previews { project: PathBuf, number: String },
 }
@@ -435,6 +443,10 @@ enum Command {
         /// Throw away workspace changes that were not checked in
         #[arg(long)]
         discard: bool,
+        /// Also delete the parts and sub-assemblies the assembly contains; parts that are used
+        /// elsewhere or named in a baseline stay
+        #[arg(long)]
+        with_contents: bool,
     },
     /// Create an assembly from parts, e.g. --part TEL-0001 --part TEL-0006:4
     NewAssembly {
@@ -477,10 +489,18 @@ enum Command {
         #[arg(long)]
         print: bool,
     },
-    /// Check in all changed and new files of a workspace
+    /// Check in all changed and new files of a workspace (the workspace is emptied afterwards)
     Checkin {
         project: PathBuf,
         workspace: PathBuf,
+    },
+    /// Empty a workspace, discarding changes that were never checked in (close SolidCraft first)
+    WipeWorkspace {
+        project: PathBuf,
+        workspace: PathBuf,
+        /// Really delete; without it only the files that would be deleted are listed
+        #[arg(long)]
+        yes: bool,
     },
     Status {
         workspace: PathBuf,
@@ -505,6 +525,16 @@ enum Command {
     Demo {
         project: PathBuf,
     },
+}
+
+/// Prints what deleting an assembly with its contents did.
+fn print_delete_tree(deleted: &[(String, PathBuf)], kept: &[(String, String)]) {
+    for (number, moved) in deleted {
+        println!("Deleted {number}; moved to {}", moved.display());
+    }
+    for (number, reason) in kept {
+        println!("Kept {number}: {reason}");
+    }
 }
 
 /// Prints the STEP import's progress: parts done and the parts being made now.
@@ -601,9 +631,13 @@ fn run_build(action: BuildCommand) -> Result<()> {
             build::remove_file(&open(&project)?, &number, &file)?;
             println!("Removed {file} from {number}");
         }
-        BuildCommand::Delete { project, number } => {
+        BuildCommand::Delete { project, number, with_contents: false } => {
             let target = open(&project)?.delete_part(&number)?;
             println!("Deleted {number}; moved to {}", target.display());
+        }
+        BuildCommand::Delete { project, number, with_contents: true } => {
+            let (deleted, kept) = open(&project)?.delete_tree(&number)?;
+            print_delete_tree(&deleted, &kept);
         }
         BuildCommand::Previews { project, number } => {
             let build = open(&project)?;
@@ -769,6 +803,17 @@ fn run() -> Result<()> {
                 let document = docs::replace_document(&project, category, &name, &file, &note)?;
                 let old = document.replaced.last().map(|old| old.stored_as.clone()).unwrap_or_default();
                 println!("Replaced {} in {}; the old file is .replaced/{old}", document.name, category.title());
+            }
+            DocCommand::Path { project, category, name } => {
+                let project = Project::open(project)?;
+                let folder = docs::category_dir(&project, category);
+                if let Some(name) = name {
+                    let path = docs::document_path(&project, category, &name);
+                    anyhow::ensure!(path.is_file(), "{name} is not in {}", category.title());
+                } else {
+                    std::fs::create_dir_all(&folder)?;
+                }
+                println!("{}", folder.display());
             }
             DocCommand::Delete { project, category, name } => {
                 let project = Project::open(project)?;
@@ -1396,9 +1441,16 @@ fn run() -> Result<()> {
             number,
             workspace,
             discard,
+            with_contents,
         } => {
-            let moved = delete_part(&Project::open(project)?, &number, workspace.as_deref(), discard)?;
-            println!("Deleted {number}; its files were moved to {}", moved.display());
+            let project = Project::open(project)?;
+            if with_contents {
+                let (deleted, kept) = delete_tree(&project, &number, workspace.as_deref(), discard)?;
+                print_delete_tree(&deleted, &kept);
+            } else {
+                let moved = delete_part(&project, &number, workspace.as_deref(), discard)?;
+                println!("Deleted {number}; its files were moved to {}", moved.display());
+            }
         }
         Command::NewAssembly {
             project,
@@ -1461,7 +1513,37 @@ fn run() -> Result<()> {
             for (number, revision) in &report.revisions {
                 println!("Checked in {number} {}", revision.id);
             }
+            for note in &report.notes {
+                println!("Note: {note}");
+            }
             print_parent_updates(&report.parents);
+            if !report.cleaned.is_empty() {
+                println!("Removed from the workspace: {}", report.cleaned.join(", "));
+            }
+            for file in &report.left_over {
+                println!("Left in the workspace (not tracked): {}", file.display());
+            }
+        }
+        Command::WipeWorkspace { project, workspace, yes } => {
+            let project = Project::open(project)?;
+            let preview = if yes { wipe_workspace(&project, &workspace)? } else { wipe_preview(&project, &workspace)? };
+            let verb = if yes { "Deleted" } else { "Would delete" };
+            for file in &preview.changed {
+                println!("{verb} (changes not checked in): {}", file.display());
+            }
+            for file in &preview.untracked {
+                println!("{verb} (not tracked): {}", file.display());
+            }
+            println!(
+                "{verb} {} tracked file(s); {} part(s) {}: {}",
+                preview.tracked,
+                preview.parts.len(),
+                if yes { "unlocked" } else { "would be unlocked" },
+                preview.parts.join(", ")
+            );
+            if !yes {
+                println!("Close SolidCraft first, then run again with --yes to wipe {}", workspace.display());
+            }
         }
         Command::Status { workspace } => {
             let mut dirty = false;

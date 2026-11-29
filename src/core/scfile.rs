@@ -23,6 +23,8 @@ pub struct ScDocument {
     pub bom: Vec<super::model::BomEntry>,
     /// Every linked file path, including files without a part number.
     pub links: Vec<String>,
+    /// The `file_sha256` recorded for each linked path (when SolidCraft stored one).
+    pub link_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -48,6 +50,7 @@ struct Metadata {
 struct Link {
     path: Option<String>,
     file: Option<String>,
+    file_sha256: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -145,6 +148,11 @@ fn read_sc_with(
         .values()
         .filter_map(|link| link.path.clone().or_else(|| link.file.clone()))
         .collect();
+    let link_hashes = document
+        .links
+        .values()
+        .filter_map(|link| Some((link.path.clone().or_else(|| link.file.clone())?, link.file_sha256.clone()?)))
+        .collect();
     let mut quantities = BTreeMap::<String, u32>::new();
     let mut count_file = |file_name: &str| {
         if let Some(number) = resolve(file_name) {
@@ -194,6 +202,7 @@ fn read_sc_with(
             .map(|(number, qty)| super::model::BomEntry { number, qty })
             .collect(),
         links,
+        link_hashes,
     })
 }
 

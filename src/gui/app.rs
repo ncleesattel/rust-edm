@@ -10,7 +10,7 @@ use eframe::egui;
 use rust_edm::core::{
     BomEntry, DocCategory, MfgRevision, OrderItem, ParentUpdate, Part, PartKind, Project,
     ProjectConfig, ProjectDocument, ReleaseItem, ReleaseOutcome, Revision, RevisionFile,
-    RevisionState,
+    RevisionState, DeleteTreePlan,
     addenda, assembly_mesh, build, docs, external, freecad,
     manufacturing as mfg, slicer,
     history::local_time,
@@ -19,9 +19,10 @@ use rust_edm::core::{
     step_import::{ImportOptions, ImportReport, import_step, read_structure},
     stepfile::{StepStructure, step_schema},
     workspace::{
-        add_to_workspace, baselines, checkin_report, checkout, default_view_dir, delete_part,
+        add_to_workspace, baselines, checkin_report, checkout, default_view_dir, delete_part, delete_tree,
         is_workspace, new_assembly, open_read_only_view, read_manifest, release_configurations,
         remove_from_workspace, revision_letter, save_baseline, select_revision, slug, status,
+        WipePreview, wipe_preview, wipe_workspace,
         ReleaseConfiguration,
     },
 };
@@ -94,6 +95,8 @@ enum Action {
     CheckOut,
     AddToWorkspace,
     CheckIn,
+    /// Empty the workspace (asks first, listing what would be deleted).
+    WipeWorkspace,
     RemoveFromWorkspace,
     Delete,
     Status,
@@ -431,6 +434,35 @@ struct RemovalDialog {
     blockers: Vec<String>,
     notes: Vec<String>,
     error: Option<String>,
+    /// For an assembly: what deleting it with its contents would do.
+    contents: Option<Result<DeleteTreePlan, String>>,
+    with_contents: bool,
+}
+
+/// Shows what deleting an assembly with its contents deletes and keeps.
+fn delete_tree_preview(ui: &mut egui::Ui, plan: &Result<DeleteTreePlan, String>) {
+    match plan {
+        Ok(plan) => {
+            ui.label(format!("Deleted: {}", plan.delete.join(", ")));
+            for (number, reason) in &plan.kept {
+                ui.label(egui::RichText::new(format!("Kept {number}: {reason}")).small());
+            }
+        }
+        Err(error) => {
+            ui.label(egui::RichText::new(error).color(egui::Color32::from_rgb(198, 40, 40)));
+        }
+    }
+}
+
+/// The result message of deleting an assembly with its contents.
+fn delete_tree_message(deleted: &[(String, PathBuf)], kept: &[(String, String)], folder: &str) -> String {
+    let numbers: Vec<&str> = deleted.iter().map(|(number, _)| number.as_str()).collect();
+    let mut message = format!("Deleted {} (moved to {folder})", numbers.join(", "));
+    if !kept.is_empty() {
+        let kept: Vec<String> = kept.iter().map(|(number, reason)| format!("{number} ({reason})")).collect();
+        message.push_str(&format!("; kept {}", kept.join(", ")));
+    }
+    message
 }
 
 /// Asks whether to release an assembly together with its unreleased parts and sub-assemblies.
@@ -540,9 +572,13 @@ pub struct EdmApp {
     build_tab: Tab,
     /// Asks before deleting a Build item.
     build_delete: Option<String>,
+    /// For a Build assembly: "also delete its contents" and what that would do.
+    build_delete_contents: Option<(bool, Result<DeleteTreePlan, String>)>,
     /// The New part dialog creates a Build item.
     new_part_build: bool,
     move_to_build: Option<MoveToBuildDialog>,
+    /// The Wipe workspace confirmation: the workspace and what would be deleted.
+    wipe: Option<(PathBuf, WipePreview)>,
 }
 
 impl EdmApp {
@@ -617,8 +653,10 @@ impl EdmApp {
             build_selected: None,
             build_tab: Tab::Info,
             build_delete: None,
+            build_delete_contents: None,
             new_part_build: false,
             move_to_build: None,
+            wipe: None,
         };
         if let Some(path) = app.project_path.clone() {
             app.load_project(path);
@@ -854,6 +892,8 @@ impl EdmApp {
                 self.workspace.as_ref().map_or("the workspace".to_owned(), |path| path.display().to_string())
             ));
         }
+        let contents = (delete && blockers.is_empty() && row.part.kind == PartKind::Assembly)
+            .then(|| project.delete_tree_plan(number).map_err(|error| format!("{error:#}")));
         self.removal = Some(RemovalDialog {
             number: number.to_owned(),
             title: format!("{number} {} ({kind})", row.part.name),
@@ -862,6 +902,8 @@ impl EdmApp {
             blockers,
             notes,
             error: None,
+            contents,
+            with_contents: false,
         });
     }
 
@@ -1652,12 +1694,25 @@ impl EdmApp {
                 let Some(project) = &self.project else {
                     return;
                 };
+                let cleanup = |report: &rust_edm::core::workspace::CheckinReport| {
+                    let mut text = String::new();
+                    if !report.cleaned.is_empty() {
+                        text.push_str(&format!(". Removed from the workspace: {}", report.cleaned.join(", ")));
+                    }
+                    if !report.left_over.is_empty() {
+                        text.push_str(&format!(
+                            ". Not tracked, left in the workspace: {}",
+                            report.left_over.iter().map(|file| file.display().to_string()).collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                    text
+                };
                 self.message = match checkin_report(project, &workspace) {
                     Ok(report) if report.revisions.is_empty() => {
-                        "Nothing to check in; the workspace is unchanged".to_owned()
+                        format!("Nothing to check in{}", cleanup(&report))
                     }
                     Ok(report) => format!(
-                        "Checked in {} revision(s): {}{}",
+                        "Checked in {} revision(s): {}{}{}{}",
                         report.revisions.len(),
                         report
                             .revisions
@@ -1665,11 +1720,28 @@ impl EdmApp {
                             .map(|(number, revision)| format!("{number} {}", revision.id))
                             .collect::<Vec<_>>()
                             .join(", "),
-                        parent_updates_text(&report.parents)
+                        report.notes.iter().map(|note| format!(". Note: {note}")).collect::<String>(),
+                        parent_updates_text(&report.parents),
+                        cleanup(&report)
                     ),
                     Err(error) => format!("Check-in failed: {error:#}"),
                 };
                 self.reload();
+            }
+            Action::WipeWorkspace => {
+                let Some(workspace) = self.workspace_or_pick() else {
+                    return;
+                };
+                let Some(project) = &self.project else {
+                    return;
+                };
+                match wipe_preview(project, &workspace) {
+                    Ok(preview) if preview.is_empty() => {
+                        self.message = format!("The workspace {} is already empty", workspace.display());
+                    }
+                    Ok(preview) => self.wipe = Some((workspace, preview)),
+                    Err(error) => self.message = format!("Cannot wipe the workspace: {error:#}"),
+                }
             }
             Action::RemoveFromWorkspace => {
                 if let Some(number) = number {
@@ -1778,7 +1850,18 @@ impl EdmApp {
                 };
                 self.reload_build();
             }
-            Action::BuildDelete => self.build_delete = self.build_selected.clone(),
+            Action::BuildDelete => {
+                self.build_delete = self.build_selected.clone();
+                self.build_delete_contents = match (&self.build, &self.build_delete) {
+                    (Some(area), Some(number))
+                        if area.part(number).is_ok_and(|part| part.kind == PartKind::Assembly)
+                            && area.delete_blockers(number).is_ok_and(|blockers| blockers.is_empty()) =>
+                    {
+                        Some((false, area.delete_tree_plan(number).map_err(|error| format!("{error:#}"))))
+                    }
+                    _ => None,
+                };
+            }
             Action::BuildOpenInSolidCraft => {
                 let (Some(area), Some(number)) = (self.build.clone(), self.build_selected.clone()) else {
                     return;
@@ -2060,6 +2143,10 @@ impl EdmApp {
                     );
                 });
                 ribbon::group(ui, "Workspace", |ui| {
+                    push(
+                        ribbon::large_button(ui, Icon::Wipe, "Wipe workspace", on.workspace, "Empty the workspace before checking out: delete its files (also changes never checked in) and unlock its parts; asks first"),
+                        Action::WipeWorkspace,
+                    );
                     push(
                         ribbon::large_button(ui, Icon::CheckOut, "Check out", on.part && !on.checked_out_here, "Copy the part and its children to the workspace and lock it for editing"),
                         Action::CheckOut,
@@ -2731,6 +2818,80 @@ impl EdmApp {
         self.document_delete_dialog(context);
         self.build_delete_dialog(context);
         self.move_to_build_dialog(context);
+        self.wipe_dialog(context);
+    }
+
+    fn wipe_dialog(&mut self, context: &egui::Context) {
+        let Some((workspace, preview)) = self.wipe.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let warning = egui::Color32::from_rgb(198, 40, 40);
+        egui::Window::new("Wipe workspace")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(context, |ui| {
+                ui.label(egui::RichText::new(workspace.display().to_string()).strong());
+                ui.label(format!(
+                    "Deletes {} tracked file(s) and unlocks {} part(s): {}. The project is not changed.",
+                    preview.tracked,
+                    preview.parts.len(),
+                    preview.parts.join(", ")
+                ));
+                let list = |ui: &mut egui::Ui, title: &str, files: &[PathBuf]| {
+                    if files.is_empty() {
+                        return;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(title).color(warning));
+                    egui::ScrollArea::vertical().id_salt(title).max_height(140.0).show(ui, |ui| {
+                        for file in files {
+                            let name = file.display().to_string();
+                            let text = if name.to_ascii_lowercase().ends_with(".sc") {
+                                egui::RichText::new(format!("{name}  (SolidCraft model)")).strong()
+                            } else {
+                                egui::RichText::new(name)
+                            };
+                            ui.label(text);
+                        }
+                    });
+                };
+                list(ui, "Changes that were never checked in (they are lost):", &preview.changed);
+                list(ui, "Files rust-edm doesn't track (new models included):", &preview.untracked);
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Close SolidCraft first, or it may save the files back.").weak());
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::image_and_text(Icon::Wipe.image(16.0), "Wipe")).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            return;
+        }
+        if !confirm {
+            self.wipe = Some((workspace, preview));
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        self.message = match wipe_workspace(project, &workspace) {
+            Ok(wiped) => format!(
+                "Wiped {}: {} file(s) deleted, {} part(s) unlocked",
+                workspace.display(),
+                wiped.tracked + wiped.untracked.len(),
+                wiped.parts.len()
+            ),
+            Err(error) => format!("Could not wipe the workspace: {error:#}"),
+        };
+        self.reload();
     }
 
     fn move_to_build_dialog(&mut self, context: &egui::Context) {
@@ -2991,6 +3152,13 @@ impl EdmApp {
                             .color(egui::Color32::from_rgb(198, 40, 40)),
                     );
                 }
+                if let Some((with_contents, plan)) = &mut self.build_delete_contents {
+                    ui.checkbox(with_contents, "Also delete the parts and sub-assemblies it contains")
+                        .on_hover_text("Items that are used by other assemblies stay");
+                    if *with_contents {
+                        delete_tree_preview(ui, plan);
+                    }
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -3006,18 +3174,27 @@ impl EdmApp {
             });
         if !open || cancel {
             self.build_delete = None;
+            self.build_delete_contents = None;
             return;
         }
         if !confirm {
             return;
         }
         self.build_delete = None;
+        let with_contents = self.build_delete_contents.take().is_some_and(|(with_contents, _)| with_contents);
         let Some(area) = self.build.clone() else {
             return;
         };
-        self.message = match area.delete_part(&number) {
-            Ok(target) => format!("Deleted {number}; it was moved to {}", target.display()),
-            Err(error) => format!("Could not delete {number}: {error:#}"),
+        self.message = if with_contents {
+            match area.delete_tree(&number) {
+                Ok((deleted, kept)) => delete_tree_message(&deleted, &kept, "build/deleted/"),
+                Err(error) => format!("Could not delete {number}: {error:#}"),
+            }
+        } else {
+            match area.delete_part(&number) {
+                Ok(target) => format!("Deleted {number}; it was moved to {}", target.display()),
+                Err(error) => format!("Could not delete {number}: {error:#}"),
+            }
         };
         self.image_path = None;
         self.image = None;
@@ -3056,6 +3233,13 @@ impl EdmApp {
             if ui.add(egui::Button::image_and_text(Icon::AddFiles.image(16.0), "Add…")).clicked() {
                 actions.push(Action::AddDocuments);
             }
+            if ui
+                .add(egui::Button::image_and_text(Icon::OpenFolder.image(16.0), "Open folder"))
+                .on_hover_text("Show the folder of this category in the file manager (it is created if missing)")
+                .clicked()
+            {
+                actions.push(Action::OpenDocsFolder);
+            }
         });
         ui.label(egui::RichText::new(docs::category_dir(project, category).display().to_string()).small().weak());
         ui.separator();
@@ -3092,6 +3276,13 @@ impl EdmApp {
                     ui.horizontal(|ui| {
                         if ui.button("Open").clicked() {
                             actions.push(Action::OpenFile(docs::document_path(project, category, &document.name)));
+                        }
+                        if ui
+                            .add(egui::Button::image(Icon::OpenFolder.image(14.0)))
+                            .on_hover_text("Open folder: show the file in the file manager, e.g. when no app opens this file type")
+                            .clicked()
+                        {
+                            actions.push(Action::OpenDocsFolder);
                         }
                         if ui.button("Replace…").clicked() {
                             actions.push(Action::ReplaceDocument(category, document.name.clone()));
@@ -4415,6 +4606,13 @@ impl EdmApp {
                 for note in &dialog.notes {
                     ui.label(note);
                 }
+                if let Some(plan) = &dialog.contents {
+                    ui.checkbox(&mut dialog.with_contents, "Also delete the parts and sub-assemblies it contains")
+                        .on_hover_text("Parts that are used by other assemblies or named in a baseline stay in the project");
+                    if dialog.with_contents {
+                        delete_tree_preview(ui, plan);
+                    }
+                }
                 ui.checkbox(&mut dialog.discard, "Discard workspace changes that were not checked in");
                 if let Some(error) = &dialog.error {
                     ui.label(egui::RichText::new(error).color(warning));
@@ -4448,7 +4646,11 @@ impl EdmApp {
             return;
         };
         let number = dialog.number.clone();
-        let result = if dialog.delete {
+        let result = if dialog.delete && dialog.with_contents && dialog.contents.is_some() {
+            delete_tree(project, &number, self.workspace.as_deref(), dialog.discard).map(|(deleted, kept)| {
+                delete_tree_message(&deleted, &kept, &project.root().join("deleted").display().to_string())
+            })
+        } else if dialog.delete {
             delete_part(project, &number, self.workspace.as_deref(), dialog.discard).map(|moved| {
                 format!("Deleted {}; its files were moved to {}", dialog.title, moved.display())
             })

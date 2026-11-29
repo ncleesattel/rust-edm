@@ -371,6 +371,25 @@ mod tests {
             assert_eq!(category.title().parse::<DocCategory>(), Ok(category));
         }
         assert_eq!("spec".parse::<DocCategory>(), Ok(DocCategory::Specification));
+        assert_eq!("src".parse::<DocCategory>(), Ok(DocCategory::Source));
+        assert_eq!("Source".parse::<DocCategory>(), Ok(DocCategory::Source));
         assert!("drawings".parse::<DocCategory>().is_err());
+    }
+
+    #[test]
+    fn source_files_are_kept_and_replaced() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let source = temp.path().join("housing.3fz");
+        fs::write(&source, b"3fz v1")?;
+        add_documents(&project, DocCategory::Source, &[source.clone()], "Original from Fusion")?;
+        assert!(project.root().join("docs/source/housing.3fz").is_file());
+        fs::write(&source, b"3fz v2")?;
+        let replaced = replace_document(&project, DocCategory::Source, "housing.3fz", &source, "")?;
+        assert_eq!(replaced.replaced.len(), 1);
+        assert_eq!(fs::read(document_path(&project, DocCategory::Source, "housing.3fz"))?, b"3fz v2");
+        let actions: Vec<String> = events(&project, DocCategory::Source)?.into_iter().map(|e| e.action).collect();
+        assert_eq!(actions, vec!["added", "replaced"]);
+        Ok(())
     }
 }

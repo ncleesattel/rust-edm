@@ -62,6 +62,66 @@ fn is_model_name(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".sc")
 }
 
+/// Where the next stored state of a part goes (see [`Project::next_store_target`]).
+#[derive(Clone, Debug)]
+pub struct StoreTarget {
+    /// The revision id that is written.
+    pub id: String,
+    /// `true` when `id` is the latest in-work revision, rewritten in place (pre-release).
+    pub overwrite: bool,
+    /// The latest revision before storing.
+    pub previous: Revision,
+    /// Baselines that name the latest revision of a pre-release part and so force a new iteration.
+    pub baselines: Vec<String>,
+}
+
+/// Deleting an assembly together with its contents (see [`Project::delete_tree_plan`]).
+#[derive(Clone, Debug, Default)]
+pub struct DeleteTreePlan {
+    /// The parts deleted, the assembly first and every part after the assemblies that use it.
+    pub delete: Vec<String>,
+    /// Contained parts that stay in the project, with the reason.
+    pub kept: Vec<(String, String)>,
+}
+
+/// Adds the parts a stopped [`Project::delete_tree`] already deleted to its error.
+pub(crate) fn deleted_so_far(error: anyhow::Error, deleted: &[(String, PathBuf)]) -> anyhow::Error {
+    if deleted.is_empty() {
+        return error;
+    }
+    let numbers: Vec<&str> = deleted.iter().map(|(number, _)| number.as_str()).collect();
+    error.context(format!(
+        "stopped after deleting {} (they can be restored from deleted/)",
+        numbers.join(", ")
+    ))
+}
+
+const STAGED_SUFFIX: &str = ".new";
+const REPLACED_SUFFIX: &str = ".old";
+
+fn next_iteration(id: &str) -> Result<String> {
+    let (major, iteration) = id.split_once('.').context("invalid revision id")?;
+    let iteration: u32 = iteration.parse().context("invalid revision iteration")?;
+    Ok(format!("{major}.{}", iteration + 1))
+}
+
+/// Removes a folder even if files in it were made read-only.
+fn remove_dir_writable(path: &Path) -> Result<()> {
+    if fs::remove_dir_all(path).is_ok() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_dir_writable(&entry.path())?;
+        } else {
+            let _ = set_writable(&entry.path(), true);
+        }
+    }
+    let _ = set_writable(path, true);
+    fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
+}
+
 const CONFIG_FILE: &str = "edm-project.toml";
 const LEGACY_CONFIG_FILE: &str = "edm-vault.toml";
 
@@ -389,12 +449,86 @@ impl Project {
         let mut revisions: Vec<Revision> = Vec::new();
         for entry in fs::read_dir(self.part_dir(number))? {
             let entry = entry?;
+            // `<id>.new`/`<id>.old` are staging folders of an overwrite (see `swap_revision_dir`).
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(STAGED_SUFFIX) || name.ends_with(REPLACED_SUFFIX) {
+                continue;
+            }
             if entry.file_type()?.is_dir() && entry.path().join("rev.toml").exists() {
                 revisions.push(read_revision(number, &entry.path().join("rev.toml"))?);
             }
         }
         revisions.sort_by(|a, b| compare_revisions(&a.id, &b.id));
         Ok(revisions)
+    }
+
+    /// A part is pre-release while none of its revisions has been released (or made obsolete).
+    /// Until then its in-work revision is overwritten in place instead of getting iterations.
+    pub fn is_pre_release(&self, number: &str) -> Result<bool> {
+        Ok(self
+            .revisions(number)?
+            .iter()
+            .all(|revision| revision.state == RevisionState::InWork))
+    }
+
+    /// Where the next stored state of `number` goes (check-in, parent update, roll back while in
+    /// work): its latest in-work revision itself while the part is pre-release, unless a baseline
+    /// names that revision; otherwise the next iteration. `None` when the part has no revision.
+    pub fn next_store_target(&self, number: &str) -> Result<Option<StoreTarget>> {
+        let Some(latest) = self.revisions(number)?.into_iter().last() else {
+            return Ok(None);
+        };
+        ensure!(
+            latest.state == RevisionState::InWork,
+            "release revisions are immutable; revise the part first"
+        );
+        if self.is_pre_release(number)? {
+            let baselines = self.baselines_naming(number, Some(&latest.id))?;
+            if baselines.is_empty() {
+                return Ok(Some(StoreTarget { id: latest.id.clone(), overwrite: true, previous: latest, baselines }));
+            }
+            return Ok(Some(StoreTarget { id: next_iteration(&latest.id)?, overwrite: false, previous: latest, baselines }));
+        }
+        Ok(Some(StoreTarget { id: next_iteration(&latest.id)?, overwrite: false, previous: latest, baselines: Vec::new() }))
+    }
+
+    /// An empty staging folder `<id>.new` for overwriting revision `id`; stale staging folders
+    /// of an interrupted overwrite are removed first.
+    fn staging_dir(&self, number: &str, id: &str) -> Result<PathBuf> {
+        let staged = self.part_dir(number).join(format!("{id}{STAGED_SUFFIX}"));
+        let old = self.part_dir(number).join(format!("{id}{REPLACED_SUFFIX}"));
+        for stale in [&staged, &old] {
+            if stale.exists() {
+                remove_dir_writable(stale)?;
+            }
+        }
+        fs::create_dir_all(&staged)?;
+        Ok(staged)
+    }
+
+    /// Replaces revision folder `id` with the complete `staged` folder: the old one is renamed to
+    /// `<id>.old` first, so either the old or the new state is complete at any time.
+    fn swap_revision_dir(&self, number: &str, id: &str, staged: &Path) -> Result<()> {
+        let target = self.revision_dir(number, id);
+        let old = self.part_dir(number).join(format!("{id}{REPLACED_SUFFIX}"));
+        if old.exists() {
+            remove_dir_writable(&old)?;
+        }
+        if target.exists() {
+            fs::rename(&target, &old).with_context(|| format!("moving {number} {id} aside"))?;
+        }
+        if let Err(error) = fs::rename(staged, &target) {
+            if old.exists() {
+                let _ = fs::rename(&old, &target);
+            }
+            return Err(error).with_context(|| format!("replacing {number} {id}"));
+        }
+        if old.exists() {
+            if let Err(error) = remove_dir_writable(&old) {
+                eprintln!("warning: could not remove {}: {error:#}", old.display());
+            }
+        }
+        Ok(())
     }
 
     pub fn list_parts(&self) -> Result<Vec<Part>> {
@@ -510,6 +644,8 @@ impl Project {
 
     /// Stores the next iteration (or `A.1`). `update` is the comment of an automatic parent
     /// update; `None` for a check-in from a workspace.
+    /// Before the part's first release the latest in-work revision is overwritten in place
+    /// (see [`Project::next_store_target`]).
     fn store_iteration(
         &self,
         number: &str,
@@ -518,34 +654,37 @@ impl Project {
         update: Option<&str>,
     ) -> Result<Revision> {
         self.ensure_own(number)?;
-        let previous = self.revisions(number)?.into_iter().last();
         let mut files = BTreeMap::new();
-        let id = if let Some(previous) = previous {
-            ensure!(
-                previous.state == RevisionState::InWork,
-                "release revisions are immutable; revise the part first"
-            );
-            let (major, iteration) = previous.id.split_once('.').context("invalid revision id")?;
-            let iteration: u32 = iteration.parse().context("invalid revision iteration")?;
-            let id = format!("{major}.{}", iteration + 1);
-            let destination = self.revision_dir(number, &id);
-            fs::create_dir_all(&destination)?;
-            let old_dir = self.revision_dir(number, &previous.id);
-            for file in previous.files {
+        let mut overwritten = None;
+        let (id, destination) = if let Some(target) = self.next_store_target(number)? {
+            let destination = if target.overwrite {
+                self.staging_dir(number, &target.id)?
+            } else {
+                let destination = self.revision_dir(number, &target.id);
+                fs::create_dir_all(&destination)?;
+                destination
+            };
+            let old_dir = self.revision_dir(number, &target.previous.id);
+            for file in target.previous.files {
                 fs::copy(old_dir.join(&file.name), destination.join(&file.name))
                     .with_context(|| format!("copying {} to new iteration", file.name))?;
+                set_writable(&destination.join(&file.name), true)?;
                 files.insert(file.name.clone(), file);
             }
-            id
+            if target.overwrite {
+                overwritten = Some(target.previous.created);
+            }
+            (target.id, destination)
         } else {
             ensure!(
                 sources.iter().any(|(_, name)| name == "model.sc"),
                 "the first revision of {number} needs a model.sc"
             );
-            "A.1".to_owned()
+            let destination = self.revision_dir(number, "A.1");
+            fs::create_dir_all(&destination)?;
+            ("A.1".to_owned(), destination)
         };
-        let destination = self.revision_dir(number, &id);
-        fs::create_dir_all(&destination)?;
+        let first = overwritten.is_none() && id == "A.1";
         for (source, name) in sources {
             ensure!(
                 safe_name(name) && name != "rev.toml",
@@ -565,20 +704,25 @@ impl Project {
                 },
             );
         }
+        let overwrite_note = format!("Checked in from workspace (overwrote {id})");
         let (comment, action) = match update {
             Some(comment) => (comment, HistoryAction::Updated),
-            None if id == "A.1" => ("Created from workspace", HistoryAction::Created),
+            None if first => ("Created from workspace", HistoryAction::Created),
+            None if overwritten.is_some() => (overwrite_note.as_str(), HistoryAction::CheckedIn),
             None => ("Checked in from workspace", HistoryAction::CheckedIn),
         };
         let revision = Revision {
             id,
             state: RevisionState::InWork,
-            created: now(),
+            created: overwritten.clone().unwrap_or_else(now),
             comment: comment.to_owned(),
             files: files.into_values().collect(),
             bom,
         };
         write_toml(&destination.join("rev.toml"), &revision)?;
+        if overwritten.is_some() {
+            self.swap_revision_dir(number, &revision.id, &destination)?;
+        }
         // Automatic updates are logged once their links and previews are final.
         if update.is_none() {
             self.log_event(number, action, &revision.id, "", comment, &revision.files);
@@ -656,21 +800,45 @@ impl Project {
             "{number} {} is already the latest revision",
             source.id
         );
-        let id = self.roll_back_target(number)?;
-        let destination = self.revision_dir(number, &id);
-        ensure!(!destination.exists(), "{number} {id} already exists");
-        fs::create_dir_all(&destination)?;
+        let deleted = self.deleted_numbers()?;
+        let missing: Vec<String> = source
+            .bom
+            .iter()
+            .filter(|child| {
+                !self.part_dir(&child.number).join("part.toml").is_file() && deleted.contains(&child.number)
+            })
+            .map(|child| child.number.clone())
+            .collect();
+        ensure!(
+            missing.is_empty(),
+            "{number} {} uses {}, which was deleted from the project",
+            source.id,
+            missing.join(", ")
+        );
+        let (id, overwrite) = self.roll_back_plan(number)?;
+        let destination = if overwrite {
+            self.staging_dir(number, &id)?
+        } else {
+            let destination = self.revision_dir(number, &id);
+            ensure!(!destination.exists(), "{number} {id} already exists");
+            fs::create_dir_all(&destination)?;
+            destination
+        };
         let from = self.revision_dir(number, &source.id);
         for file in &source.files {
             fs::copy(from.join(&file.name), destination.join(&file.name))
                 .with_context(|| format!("copying {} from {}", file.name, source.id))?;
             set_writable(&destination.join(&file.name), true)?;
         }
-        let note = format!("Rolled back to {}", source.id);
+        let note = if overwrite {
+            format!("Rolled back to {} (overwrote {id})", source.id)
+        } else {
+            format!("Rolled back to {}", source.id)
+        };
         let revision = Revision {
             id,
             state: RevisionState::InWork,
-            created: now(),
+            created: if overwrite { latest.created.clone() } else { now() },
             comment: if comment.trim().is_empty() {
                 note.clone()
             } else {
@@ -680,6 +848,9 @@ impl Project {
             bom: source.bom,
         };
         write_toml(&destination.join("rev.toml"), &revision)?;
+        if overwrite {
+            self.swap_revision_dir(number, &revision.id, &destination)?;
+        }
         self.log_event(
             number,
             HistoryAction::RolledBack,
@@ -692,18 +863,23 @@ impl Project {
     }
 
     /// The id a roll-back of `number` would get: the next letter (`F.1`) after a released or
-    /// obsolete latest revision, the next iteration (`E.3`) of one still in work.
+    /// obsolete latest revision, the next iteration (`E.3`) of one still in work, and the latest
+    /// revision itself (overwritten) before the part's first release.
     pub fn roll_back_target(&self, number: &str) -> Result<String> {
+        Ok(self.roll_back_plan(number)?.0)
+    }
+
+    /// [`Project::roll_back_target`] and whether it overwrites the latest revision.
+    fn roll_back_plan(&self, number: &str) -> Result<(String, bool)> {
         let latest = self.latest_revision(number)?;
-        let (major, iteration) = latest.id.split_once('.').context("invalid revision id")?;
-        Ok(if latest.state == RevisionState::InWork {
-            let iteration: u32 = iteration.parse().context("invalid revision iteration")?;
-            format!("{major}.{}", iteration + 1)
-        } else {
-            let next = major.chars().next().context("invalid revision id")? as u8 + 1;
-            ensure!(next <= b'Z', "revision sequence exhausted");
-            format!("{}.1", next as char)
-        })
+        if latest.state == RevisionState::InWork {
+            let target = self.next_store_target(number)?.context("part has no revisions")?;
+            return Ok((target.id, target.overwrite));
+        }
+        let (major, _) = latest.id.split_once('.').context("invalid revision id")?;
+        let next = major.chars().next().context("invalid revision id")? as u8 + 1;
+        ensure!(next <= b'Z', "revision sequence exhausted");
+        Ok((format!("{}.1", next as char), false))
     }
 
     /// [`Project::roll_back`], then the assemblies above the part follow it to the top
@@ -1000,15 +1176,38 @@ impl Project {
         let mut updates = Vec::new();
         for number in order {
             let revision = self.latest_revision(&number)?;
+            // A child overwritten in place (pre-release) keeps its id; its link hash tells.
+            let link_hashes = revision
+                .files
+                .iter()
+                .find(|file| is_model_name(&file.name))
+                .and_then(|model| {
+                    super::scfile::read_sc(self.revision_dir(&number, &revision.id).join(&model.name)).ok()
+                })
+                .map(|document| document.link_hashes)
+                .unwrap_or_default();
             let mut targets = BTreeMap::new();
             for (child, linked) in self.bom_revisions(&number, &revision)? {
                 let Ok(current) = self.latest_revision(&child) else {
                     continue;
                 };
-                if current.state == RevisionState::Obsolete || current.id == linked {
+                if current.state == RevisionState::Obsolete {
                     continue;
                 }
                 if let Some(model) = current.files.iter().find(|file| is_model_name(&file.name)) {
+                    if current.id == linked {
+                        // Only own pre-release parts are ever overwritten in place.
+                        if self.is_external(&child) || !self.is_pre_release(&child)? {
+                            continue;
+                        }
+                        let suffix = format!("{child}/{}/{}", current.id, model.name);
+                        let stale = link_hashes
+                            .iter()
+                            .any(|(path, sha)| path.replace('\\', "/").ends_with(&suffix) && *sha != model.sha256);
+                        if !stale {
+                            continue;
+                        }
+                    }
                     targets.insert(
                         child.clone(),
                         super::scfile::LinkTarget {
@@ -1088,14 +1287,12 @@ impl Project {
             }
             write_toml(&directory.join("rev.toml"), &created)?;
             if revision.state == RevisionState::InWork {
-                self.log_event(
-                    &number,
-                    HistoryAction::Updated,
-                    &created.id,
-                    "",
-                    &created.comment,
-                    &created.files,
-                );
+                let comment = if created.id == revision.id {
+                    format!("{} (overwrote {})", created.comment, created.id)
+                } else {
+                    created.comment.clone()
+                };
+                self.log_event(&number, HistoryAction::Updated, &created.id, "", &comment, &created.files);
             }
             update.revision = Some(created.id);
             updates.push(update);
@@ -1183,6 +1380,8 @@ impl Project {
     }
 
     /// Revisions of other parts whose parts list contains `number`, as `(number, revision)`.
+    /// Replaced in-work iterations of pre-release parts (`A.1` when `A.2` exists) don't count:
+    /// nothing can be released from them any more.
     pub fn where_used(&self, number: &str) -> Result<Vec<(String, String)>> {
         self.check_number(number)?;
         let mut users = Vec::new();
@@ -1190,7 +1389,11 @@ impl Project {
             if part.number == number {
                 continue;
             }
-            for revision in self.revisions(&part.number)? {
+            let mut revisions = self.revisions(&part.number)?;
+            if revisions.iter().all(|revision| revision.state == RevisionState::InWork) {
+                revisions.drain(..revisions.len().saturating_sub(1));
+            }
+            for revision in revisions {
                 let bom = self
                     .effective_bom(&part.number, &revision)
                     .unwrap_or_else(|_| revision.bom.clone());
@@ -1204,6 +1407,11 @@ impl Project {
 
     /// Names of the saved baselines that contain `number`.
     pub fn baselines_using(&self, number: &str) -> Result<Vec<String>> {
+        self.baselines_naming(number, None)
+    }
+
+    /// Names of the saved baselines that contain `number` (in `revision`, if given).
+    fn baselines_naming(&self, number: &str, revision: Option<&str>) -> Result<Vec<String>> {
         let mut names = Vec::new();
         let directory = self.root.join("baselines");
         if !directory.is_dir() {
@@ -1215,7 +1423,11 @@ impl Project {
                 continue;
             }
             let baseline: super::model::Baseline = read_toml(&path)?;
-            if baseline.parts.iter().any(|part| part.number == number) {
+            if baseline
+                .parts
+                .iter()
+                .any(|part| part.number == number && revision.is_none_or(|revision| part.revision == revision))
+            {
                 names.push(baseline.name);
             }
         }
@@ -1273,6 +1485,102 @@ impl Project {
         fs::rename(self.part_dir(number), &target)
             .with_context(|| format!("moving {number} to {}", target.display()))?;
         Ok(target)
+    }
+
+    /// What deleting `number` together with the parts it contains would do (see
+    /// [`DeleteTreePlan`]). The contents are the parts and sub-assemblies of its latest revision,
+    /// level by level. A contained part is kept when anything outside the deleted set uses it or a
+    /// baseline names it; its own contents are then kept too, unless only deleted parts use them.
+    pub fn delete_tree_plan(&self, number: &str) -> Result<DeleteTreePlan> {
+        self.check_number(number)?;
+        let blockers = self.delete_blockers(number)?;
+        ensure!(
+            blockers.is_empty(),
+            "{number} cannot be deleted because {}",
+            blockers.join(" and ")
+        );
+        // Everything below `number`, in the order found.
+        let mut contained: Vec<String> = Vec::new();
+        let mut queue = vec![number.to_owned()];
+        while let Some(current) = queue.pop() {
+            let Ok(revision) = self.latest_revision(&current) else {
+                continue;
+            };
+            let bom = self.effective_bom(&current, &revision).unwrap_or_else(|_| revision.bom.clone());
+            for child in bom {
+                if child.number == number
+                    || contained.contains(&child.number)
+                    || !self.part_dir(&child.number).join("part.toml").is_file()
+                {
+                    continue;
+                }
+                contained.push(child.number.clone());
+                queue.push(child.number);
+            }
+        }
+        let mut users = BTreeMap::new();
+        let mut kept = Vec::new();
+        let mut members: BTreeSet<String> = BTreeSet::from([number.to_owned()]);
+        for child in &contained {
+            let baselines = self.baselines_using(child)?;
+            if !baselines.is_empty() {
+                kept.push((child.clone(), format!("it is part of baseline {}", baselines.join(", "))));
+                continue;
+            }
+            let mut found: Vec<String> = self.where_used(child)?.into_iter().map(|(user, _)| user).collect();
+            found.dedup();
+            users.insert(child.clone(), found);
+            members.insert(child.clone());
+        }
+        // A part used from outside stays, which can make the parts below it stay as well.
+        loop {
+            let outside = members.iter().find_map(|member| {
+                let outside: Vec<&String> = users.get(member)?.iter().filter(|user| !members.contains(*user)).collect();
+                (!outside.is_empty()).then(|| {
+                    let names: Vec<&str> = outside.iter().map(|user| user.as_str()).collect();
+                    (member.clone(), format!("it is also used by {}", names.join(", ")))
+                })
+            });
+            let Some((member, reason)) = outside else {
+                break;
+            };
+            members.remove(&member);
+            kept.push((member, reason));
+        }
+        // The assembly first; every part after all deleted assemblies that use it.
+        let mut delete = vec![number.to_owned()];
+        let mut pending: Vec<String> = contained.into_iter().filter(|child| members.contains(child)).collect();
+        while !pending.is_empty() {
+            let ready = pending.iter().position(|child| {
+                users[child].iter().all(|user| !members.contains(user) || delete.contains(user))
+            });
+            // A cycle cannot happen in a valid structure; take the rest in the order found.
+            let index = ready.unwrap_or(0);
+            delete.push(pending.remove(index));
+        }
+        kept.sort();
+        Ok(DeleteTreePlan { delete, kept })
+    }
+
+    /// Deletes `number` and the parts it contains (see [`Project::delete_tree_plan`]); returns
+    /// the deleted numbers with the folders they were moved to, and the kept parts.
+    pub fn delete_tree(&self, number: &str) -> Result<(Vec<(String, PathBuf)>, Vec<(String, String)>)> {
+        let plan = self.delete_tree_plan(number)?;
+        for part in &plan.delete {
+            if let Some(workspace) = self.lock_owner(part)? {
+                anyhow::bail!(
+                    "{part} is checked out to {}; check it in or remove it from that workspace first",
+                    workspace.display()
+                );
+            }
+            super::manufacturing::ensure_not_mfg_locked(self, part)?;
+        }
+        let mut deleted = Vec::new();
+        for part in &plan.delete {
+            let moved = self.delete_part(part).map_err(|error| deleted_so_far(error, &deleted))?;
+            deleted.push((part.clone(), moved));
+        }
+        Ok((deleted, plan.kept))
     }
 
     /// Numbers of parts that were deleted (moved to `deleted/`).
@@ -1798,6 +2106,254 @@ mod tests {
             fs::read(project.revision_dir(&part.number, "A.1").join("iso.png"))?,
             b"png"
         );
+        Ok(())
+    }
+
+    /// A project whose SolidCraft CLI is a stand-in that writes fake previews.
+    fn fake_cli_project(temp: &Path) -> Result<Project> {
+        use std::os::unix::fs::PermissionsExt;
+        let cli = temp.join("solidcraft-cli");
+        fs::write(
+            &cli,
+            "#!/bin/sh\ncase \"$1\" in run) content=mesh ;; snapshot) content=png ;; esac\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then shift; printf '%s' \"$content\" > \"$1\"; fi; shift; done\n",
+        )?;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755))?;
+        let config = ProjectConfig {
+            solidcraft_cli: cli.to_string_lossy().into_owned(),
+            ..ProjectConfig::default()
+        };
+        Project::initialize(temp.join("project"), config)
+    }
+
+    fn write_sc(path: &Path, document: &str) -> Result<()> {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(fs::File::create(path)?);
+        archive.start_file("document.json", zip::write::SimpleFileOptions::default())?;
+        archive.write_all(document.as_bytes())?;
+        archive.finish()?;
+        Ok(())
+    }
+
+    fn model_hash(project: &Project, number: &str) -> Result<String> {
+        let revision = project.latest_revision(number)?;
+        Ok(revision.files.iter().find(|file| file.name == "model.sc").context("no model")?.sha256.clone())
+    }
+
+    #[test]
+    fn pre_release_parts_are_overwritten_in_place_and_parents_follow() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = fake_cli_project(temp.path())?;
+        let tube_source = temp.path().join("tube.sc");
+        write_sc(&tube_source, r#"{"metadata":{}}"#)?;
+        let tube = project.create_part("Tube", PartKind::Part, "TEL-0001_tube", "", &[tube_source])?;
+        let assembly_source = temp.path().join("assembly.sc");
+        write_sc(
+            &assembly_source,
+            &format!(
+                r#"{{"links":{{"1":{{"path":"../../TEL-0001/A.1/model.sc","file_sha256":"{}"}}}},"occurrences":[{{"component":1}}]}}"#,
+                model_hash(&project, &tube.number)?
+            ),
+        )?;
+        let assembly = project.create_part("Assembly", PartKind::Assembly, "TEL-0002_assembly", "", &[assembly_source])?;
+        assert!(project.is_pre_release(&tube.number)?);
+
+        // The child is overwritten: same id, new content.
+        let changed = temp.path().join("tube2.sc");
+        write_sc(&changed, r#"{"metadata":{"description":"longer"}}"#)?;
+        let stored = project.checkin_files(&tube.number, &[(changed.clone(), "model.sc".to_owned())], Vec::new())?;
+        assert_eq!(stored.id, "A.1");
+        assert_eq!(project.revisions(&tube.number)?.len(), 1);
+        let new_hash = model_hash(&project, &tube.number)?;
+        assert_eq!(new_hash, Project::hash_file(&changed)?);
+
+        // The parent's link hash is stale, so it is refreshed, also in place.
+        let updates = project.update_parents(&[tube.number.clone()])?;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].revision.as_deref(), Some("A.1"));
+        assert_eq!(project.revisions(&assembly.number)?.len(), 1);
+        let document = crate::core::scfile::read_sc(project.revision_dir(&assembly.number, "A.1").join("model.sc"))?;
+        assert_eq!(document.link_hashes["../../TEL-0001/A.1/model.sc"], new_hash);
+        let history = history::read_history(&project.part_dir(&assembly.number))?;
+        assert!(history.iter().any(|event| event.comment.contains("overwrote A.1")), "{history:?}");
+        // Nothing left to update.
+        assert!(project.update_parents(&[tube.number.clone()])?.is_empty());
+
+        // A stale staging folder is no revision and is removed by the next store.
+        let stale = project.part_dir(&tube.number).join("A.1.new");
+        fs::create_dir_all(&stale)?;
+        fs::copy(project.revision_dir(&tube.number, "A.1").join("rev.toml"), stale.join("rev.toml"))?;
+        assert_eq!(project.revisions(&tube.number)?.len(), 1);
+        project.checkin_files(&tube.number, &[(changed.clone(), "model.sc".to_owned())], Vec::new())?;
+        assert!(!stale.exists());
+        assert!(!project.part_dir(&tube.number).join("A.1.old").exists());
+
+        // After the first release iterations work as before.
+        project.release(&tube.number, "A.1")?;
+        assert!(!project.is_pre_release(&tube.number)?);
+        project.revise(&tube.number, "next")?;
+        let stored = project.checkin_files(&tube.number, &[(changed, "model.sc".to_owned())], Vec::new())?;
+        assert_eq!(stored.id, "B.2");
+        Ok(())
+    }
+
+    #[test]
+    fn roll_back_before_release_overwrites_the_latest_revision() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = fake_cli_project(temp.path())?;
+        let one = temp.path().join("one.sc");
+        fs::write(&one, b"one")?;
+        let part = project.create_part("Tube", PartKind::Part, "TEL-0001_tube", "", &[one])?;
+        // A baseline on A.1 forces A.2 (the layout older projects have as well).
+        let baseline = project.root().join("baselines").join("proto.toml");
+        write_toml(
+            &baseline,
+            &super::super::model::Baseline {
+                name: "proto".to_owned(),
+                created: now(),
+                parts: vec![super::super::model::BaselinePart { number: part.number.clone(), revision: "A.1".to_owned() }],
+            },
+        )?;
+        let two = temp.path().join("two.sc");
+        fs::write(&two, b"two")?;
+        assert_eq!(project.checkin_files(&part.number, &[(two, "model.sc".to_owned())], Vec::new())?.id, "A.2");
+        fs::remove_file(&baseline)?;
+
+        assert_eq!(project.roll_back_target(&part.number)?, "A.2");
+        let rolled = project.roll_back(&part.number, "A.1", "")?;
+        assert_eq!(rolled.id, "A.2");
+        assert_eq!(project.revisions(&part.number)?.len(), 2);
+        assert_eq!(fs::read(project.revision_dir(&part.number, "A.2").join("model.sc"))?, b"one");
+        assert!(rolled.comment.contains("overwrote A.2"));
+        Ok(())
+    }
+
+    #[test]
+    fn removed_subassemblies_can_be_deleted_before_release() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = fake_cli_project(temp.path())?;
+        let source = |name: &str, json: &str| -> Result<PathBuf> {
+            let path = temp.path().join(name);
+            write_sc(&path, json)?;
+            Ok(path)
+        };
+        let uses = |number: &str| format!(r#"{{"links":{{"1":{{"path":"../../{number}/A.1/model.sc"}}}},"occurrences":[{{"component":1}}]}}"#);
+        let sub = project.create_part("Sub", PartKind::Assembly, "TEL-0001_sub", "", &[source("sub.sc", "{}")?])?;
+        let old = project.create_part("Old", PartKind::Assembly, "TEL-0002_old", "", &[source("old.sc", "{}")?])?;
+        let top = project.create_part(
+            "Top",
+            PartKind::Assembly,
+            "TEL-0003_top",
+            "",
+            &[source("top.sc", &uses(&sub.number))?],
+        )?;
+        assert_eq!(project.where_used(&sub.number)?, vec![(top.number.clone(), "A.1".to_owned())]);
+        assert!(project.delete_part(&sub.number).is_err());
+
+        // New flow: the check-in without the subassembly overwrites A.1, so it is free to delete.
+        let empty = source("top-empty.sc", "{}")?;
+        let stored = project.checkin_files(&top.number, &[(empty.clone(), "model.sc".to_owned())], Vec::new())?;
+        assert_eq!(stored.id, "A.1");
+        assert!(project.where_used(&sub.number)?.is_empty());
+        project.delete_part(&sub.number)?;
+
+        // Legacy layout: A.1 uses `old`, A.2 (made by older versions) doesn't.
+        let mut a1 = project.revision(&top.number, "A.1")?;
+        let a2_dir = project.revision_dir(&top.number, "A.2");
+        fs::create_dir_all(&a2_dir)?;
+        fs::copy(project.revision_dir(&top.number, "A.1").join("model.sc"), a2_dir.join("model.sc"))?;
+        let mut a2 = a1.clone();
+        a2.id = "A.2".to_owned();
+        a2.files.retain(|file| file.name == "model.sc");
+        write_toml(&a2_dir.join("rev.toml"), &a2)?;
+        let a1_dir = project.revision_dir(&top.number, "A.1");
+        write_sc(&a1_dir.join("model.sc"), &uses(&old.number))?;
+        a1.bom = vec![crate::core::model::BomEntry { number: old.number.clone(), qty: 1 }];
+        write_toml(&a1_dir.join("rev.toml"), &a1)?;
+        assert!(project.where_used(&old.number)?.is_empty());
+        project.delete_part(&old.number)?;
+        // Rolling back to A.1 would bring back the deleted part.
+        let error = format!("{:#}", project.roll_back(&top.number, "A.1", "").unwrap_err());
+        assert!(error.contains("TEL-0002") && error.contains("deleted"), "{error}");
+
+        // Once released, every revision of an assembly counts again (also the replaced B.1).
+        let bolt = project.create_part("Bolt", PartKind::Part, "TEL-0004_bolt", "", &[source("bolt.sc", "{}")?])?;
+        let frame = project.create_part(
+            "Frame",
+            PartKind::Assembly,
+            "TEL-0005_frame",
+            "",
+            &[source("frame.sc", &uses(&bolt.number))?],
+        )?;
+        project.release_with_children(&frame.number, "A.1")?;
+        project.revise(&frame.number, "without the bolt")?;
+        project.checkin_files(&frame.number, &[(empty, "model.sc".to_owned())], Vec::new())?;
+        assert_eq!(
+            project.where_used(&bolt.number)?,
+            vec![(frame.number.clone(), "A.1".to_owned()), (frame.number.clone(), "B.1".to_owned())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn assemblies_are_deleted_with_the_parts_only_they_use() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = fake_cli_project(temp.path())?;
+        let source = |name: &str, json: &str| -> Result<PathBuf> {
+            let path = temp.path().join(name);
+            write_sc(&path, json)?;
+            Ok(path)
+        };
+        let uses = |numbers: &[&str]| {
+            let links: Vec<String> = numbers
+                .iter()
+                .enumerate()
+                .map(|(index, number)| format!(r#""{}":{{"path":"../../{number}/A.1/model.sc"}}"#, index + 1))
+                .collect();
+            let occurrences: Vec<String> =
+                (1..=numbers.len()).map(|index| format!(r#"{{"component":{index}}}"#)).collect();
+            format!(r#"{{"links":{{{}}},"occurrences":[{}]}}"#, links.join(","), occurrences.join(","))
+        };
+        let part = |name: &str, stem: &str| project.create_part(name, PartKind::Part, stem, "", &[source(&format!("{stem}.sc"), "{}")?]);
+        let bolt = part("Bolt", "TEL-0001_bolt")?;
+        let shared = part("Shared", "TEL-0002_shared")?;
+        let pinned = part("Pinned", "TEL-0003_pinned")?;
+        let nut = part("Nut", "TEL-0004_nut")?;
+        let assembly = |name: &str, stem: &str, children: &[&str]| {
+            project.create_part(name, PartKind::Assembly, stem, "", &[source(&format!("{stem}.sc"), &uses(children))?])
+        };
+        // `nut` is used by `sub` and directly by `top`; both are deleted, so it goes too.
+        let sub = assembly("Sub", "TEL-0005_sub", &[&bolt.number, &shared.number, &pinned.number, &nut.number])?;
+        let other = assembly("Other", "TEL-0006_other", &[&shared.number])?;
+        let top = assembly("Top", "TEL-0007_top", &[&sub.number, &nut.number])?;
+        write_toml(
+            &project.root().join("baselines").join("proto.toml"),
+            &super::super::model::Baseline {
+                name: "proto".to_owned(),
+                created: now(),
+                parts: vec![super::super::model::BaselinePart { number: pinned.number.clone(), revision: "A.1".to_owned() }],
+            },
+        )?;
+
+        let plan = project.delete_tree_plan(&top.number)?;
+        assert_eq!(plan.delete[..2], [top.number.clone(), sub.number.clone()]);
+        let mut rest = plan.delete[2..].to_vec();
+        rest.sort();
+        assert_eq!(rest, vec![bolt.number.clone(), nut.number.clone()]);
+        assert_eq!(plan.kept.len(), 2, "{:?}", plan.kept);
+        assert_eq!(plan.kept[0].0, shared.number);
+        assert!(plan.kept[0].1.contains(&other.number));
+        assert_eq!(plan.kept[1].0, pinned.number);
+        assert!(plan.kept[1].1.contains("proto"));
+        // A part used elsewhere cannot be the starting point.
+        assert!(project.delete_tree_plan(&sub.number).is_err());
+
+        let (deleted, kept) = project.delete_tree(&top.number)?;
+        assert_eq!(deleted.len(), 4);
+        assert!(deleted.iter().all(|(_, folder)| folder.join("part.toml").is_file()));
+        assert_eq!(kept.len(), 2);
+        let mut left: Vec<String> = project.list_parts()?.into_iter().map(|part| part.number).collect();
+        left.sort();
+        assert_eq!(left, vec![shared.number, pinned.number, other.number]);
         Ok(())
     }
 }

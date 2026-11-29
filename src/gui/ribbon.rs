@@ -42,6 +42,7 @@ pub enum Icon {
     Build,
     Document,
     Move,
+    Wipe,
 }
 
 impl Icon {
@@ -88,6 +89,7 @@ impl Icon {
             Icon::Build => egui::include_image!("../../assets/icons/build.svg"),
             Icon::Document => egui::include_image!("../../assets/icons/document.svg"),
             Icon::Move => egui::include_image!("../../assets/icons/move.svg"),
+            Icon::Wipe => egui::include_image!("../../assets/icons/wipe.svg"),
         }
     }
 

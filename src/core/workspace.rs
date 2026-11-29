@@ -197,21 +197,176 @@ pub fn remove_from_workspace(
 ) -> Result<()> {
     let workspace = workspace.as_ref();
     let mut manifest = read_manifest(workspace)?;
-    let index = removable_entry(project, number, workspace, &manifest, discard_changes)?;
-    let entry = manifest.entries.remove(index);
-    for file in &entry.files {
-        let path = workspace.join(&file.workspace_name);
-        if path.is_file() {
-            set_writable(&path, true)?;
-            fs::remove_file(&path)
-                .with_context(|| format!("removing {}", path.display()))?;
+    removable_entry(project, number, workspace, &manifest, discard_changes)?;
+    drop_entries(project, workspace, &mut manifest, &[number.to_owned()])?;
+    Ok(())
+}
+
+/// Deletes the workspace files of the entries for `numbers` (their tracked files and the
+/// generated `<stem>_model.3mf`/`<stem>_iso.png`), drops them from the manifest and releases
+/// their locks held by this workspace. Returns the numbers that were dropped.
+fn drop_entries(
+    project: &Project,
+    workspace: &Path,
+    manifest: &mut WorkspaceManifest,
+    numbers: &[String],
+) -> Result<Vec<String>> {
+    let canonical = workspace.canonicalize()?;
+    let mut dropped = Vec::new();
+    for number in numbers {
+        let Some(index) = manifest.entries.iter().position(|entry| &entry.number == number) else {
+            continue;
+        };
+        let entry = manifest.entries.remove(index);
+        let mut names: Vec<String> = entry.files.iter().map(|file| file.workspace_name.clone()).collect();
+        if let Ok(part) = project.part(number) {
+            names.push(format!("{}_model.3mf", part.file_stem));
+            names.push(format!("{}_iso.png", part.file_stem));
+        }
+        for name in names {
+            // Only plain file names inside the workspace are ever deleted.
+            let mut components = Path::new(&name).components();
+            if !matches!((components.next(), components.next()), (Some(std::path::Component::Normal(_)), None)) {
+                continue;
+            }
+            let path = workspace.join(&name);
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                set_writable(&path, true)?;
+                fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            }
+        }
+        if project.lock_owner(number)? == Some(canonical.clone()) {
+            project.clear_lock(number)?;
+        }
+        dropped.push(number.clone());
+    }
+    write_manifest(workspace, manifest)?;
+    Ok(dropped)
+}
+
+/// Every file in the workspace folder (relative paths, sorted), without `.edm/` and without
+/// following symbolic links (a link itself is listed as a file).
+fn workspace_files(workspace: &Path) -> Result<Vec<PathBuf>> {
+    fn walk(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            if relative == Path::new(".edm") {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                walk(root, &path, files)?;
+            } else {
+                files.push(relative);
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(workspace, workspace, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+/// What [`wipe_workspace`] deletes (or deleted).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WipePreview {
+    /// Tracked files with changes that were never checked in (relative paths).
+    pub changed: Vec<PathBuf>,
+    /// Files rust-edm doesn't track, including new SolidCraft files (relative paths).
+    pub untracked: Vec<PathBuf>,
+    /// Number of tracked files (unchanged ones included) in the workspace.
+    pub tracked: usize,
+    /// The parts in the workspace; they are unlocked.
+    pub parts: Vec<String>,
+}
+
+impl WipePreview {
+    pub fn is_empty(&self) -> bool {
+        self.untracked.is_empty() && self.tracked == 0 && self.parts.is_empty()
+    }
+}
+
+/// Lists what [`wipe_workspace`] would delete. Only folders that are workspaces of `project` are
+/// accepted.
+pub fn wipe_preview(project: &Project, workspace: impl AsRef<Path>) -> Result<WipePreview> {
+    let workspace = workspace.as_ref();
+    ensure!(
+        is_workspace(workspace),
+        "{} is not a rust-edm workspace (it has no {MANIFEST})",
+        workspace.display()
+    );
+    let manifest = read_manifest(workspace)?;
+    ensure!(
+        manifest.project == project_root(project)?,
+        "workspace {} belongs to a different project ({})",
+        workspace.display(),
+        manifest.project
+    );
+    let mut preview = WipePreview::default();
+    let mut tracked = BTreeSet::new();
+    for entry in &manifest.entries {
+        preview.parts.push(entry.number.clone());
+        for file in &entry.files {
+            let path = workspace.join(&file.workspace_name);
+            tracked.insert(PathBuf::from(&file.workspace_name));
+            if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                continue;
+            }
+            preview.tracked += 1;
+            if entry.revision.is_empty() || Project::hash_file(&path)? != file.sha256 {
+                preview.changed.push(PathBuf::from(&file.workspace_name));
+            }
+        }
+        // Previews generated by a check-in count as tracked too.
+        if let Ok(part) = project.part(&entry.number) {
+            for name in [format!("{}_model.3mf", part.file_stem), format!("{}_iso.png", part.file_stem)] {
+                if tracked.insert(PathBuf::from(&name)) && workspace.join(&name).is_file() {
+                    preview.tracked += 1;
+                }
+            }
         }
     }
-    write_manifest(workspace, &manifest)?;
-    if project.lock_owner(number)? == Some(workspace.canonicalize()?) {
-        project.clear_lock(number)?;
+    preview.untracked = workspace_files(workspace)?
+        .into_iter()
+        .filter(|file| !tracked.contains(file))
+        .collect();
+    preview.changed.sort();
+    Ok(preview)
+}
+
+/// Empties a workspace: deletes every tracked and untracked file (also changes that were never
+/// checked in), unlocks its parts and empties its manifest. `.edm/` stays, nothing outside the
+/// folder is touched and symbolic links are removed, not followed. Returns what was deleted.
+pub fn wipe_workspace(project: &Project, workspace: impl AsRef<Path>) -> Result<WipePreview> {
+    let workspace = workspace.as_ref();
+    let preview = wipe_preview(project, workspace)?;
+    let mut manifest = read_manifest(workspace)?;
+    let numbers: Vec<String> = manifest.entries.iter().map(|entry| entry.number.clone()).collect();
+    drop_entries(project, workspace, &mut manifest, &numbers)?;
+    let mut folders = BTreeSet::new();
+    for file in &preview.untracked {
+        let path = workspace.join(file);
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_file() {
+            set_writable(&path, true)?;
+        }
+        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        let mut parent = file.parent();
+        while let Some(folder) = parent.filter(|folder| !folder.as_os_str().is_empty()) {
+            folders.insert(folder.to_path_buf());
+            parent = folder.parent();
+        }
     }
-    Ok(())
+    // Sub-folders that are empty now go too (deepest first).
+    for folder in folders.iter().rev() {
+        let _ = fs::remove_dir(workspace.join(folder));
+    }
+    Ok(preview)
 }
 
 /// The manifest index of `number`, after checking that it can be removed from the workspace.
@@ -313,6 +468,29 @@ pub fn delete_part(
     // A lock left behind by a workspace that no longer holds the part.
     project.clear_lock(number)?;
     project.delete_part(number)
+}
+
+/// Deletes an assembly together with the parts it contains (see [`Project::delete_tree_plan`]):
+/// each one as by [`delete_part`], the assembly first. Contained parts used elsewhere or named in
+/// a baseline stay. Returns the deleted numbers with their folders in `deleted/`, and the kept
+/// parts with the reason.
+pub fn delete_tree(
+    project: &Project,
+    number: &str,
+    workspace: Option<&Path>,
+    discard_changes: bool,
+) -> Result<(Vec<(String, PathBuf)>, Vec<(String, String)>)> {
+    let plan = project.delete_tree_plan(number)?;
+    for part in &plan.delete {
+        super::manufacturing::ensure_not_mfg_locked(project, part)?;
+    }
+    let mut deleted = Vec::new();
+    for part in &plan.delete {
+        let moved = delete_part(project, part, workspace, discard_changes)
+            .map_err(|error| super::project::deleted_so_far(error, &deleted))?;
+        deleted.push((part.clone(), moved));
+    }
+    Ok((deleted, plan.kept))
 }
 
 /// Copies a part tree into `destination` without locking anything, for viewing only.
@@ -1134,6 +1312,12 @@ pub fn checkin(project: &Project, workspace: impl AsRef<Path>) -> Result<Vec<Rev
 pub struct CheckinReport {
     pub revisions: Vec<(String, Revision)>,
     pub parents: Vec<ParentUpdate>,
+    /// Remarks for the user, e.g. a pre-release revision kept because a baseline names it.
+    pub notes: Vec<String>,
+    /// Parts removed from the workspace after the check-in (it is emptied every time).
+    pub cleaned: Vec<String>,
+    /// Files rust-edm doesn't track that stayed in the workspace (relative paths).
+    pub left_over: Vec<PathBuf>,
 }
 
 /// Checks in a workspace; assemblies above the checked-in parts that are not in the workspace
@@ -1171,6 +1355,7 @@ pub fn checkin_report(project: &Project, workspace: impl AsRef<Path>) -> Result<
     );
     let parts = link_resolver(project, &manifest)?;
     let mut updated = Vec::new();
+    let mut notes = Vec::new();
     for index in checkin_order(project, &parts, workspace, &manifest) {
         let _ = rewrite_workspace_entry_links(&parts, &manifest, index, workspace)?;
         let mut entry = manifest.entries[index].clone();
@@ -1268,6 +1453,17 @@ pub fn checkin_report(project: &Project, workspace: impl AsRef<Path>) -> Result<
                 let _ = fs::remove_file(temporary_model);
             }
         }
+        if let Ok(Some(target)) = project.next_store_target(&entry.number) {
+            if !target.overwrite && !target.baselines.is_empty() {
+                notes.push(format!(
+                    "{} {} is in baseline {}, so it was kept and {} was stored",
+                    entry.number,
+                    target.previous.id,
+                    target.baselines.join(", "),
+                    target.id
+                ));
+            }
+        }
         let revision_result = project.checkin_files(&entry.number, &files, bom);
         if let Some(path) = rewritten_model {
             let _ = fs::remove_file(path);
@@ -1310,9 +1506,16 @@ pub fn checkin_report(project: &Project, workspace: impl AsRef<Path>) -> Result<
     } else {
         project.update_parents(&numbers)?
     };
+    // Everything is stored: empty the workspace so it can't hold outdated copies.
+    let all: Vec<String> = manifest.entries.iter().map(|entry| entry.number.clone()).collect();
+    let cleaned = drop_entries(project, workspace, &mut manifest, &all)?;
+    let left_over = workspace_files(workspace)?;
     Ok(CheckinReport {
         revisions: updated,
         parents,
+        notes,
+        cleaned,
+        left_over,
     })
 }
 
@@ -1429,11 +1632,24 @@ mod tests {
         assert!(checkout(&project, &part.number, &competing, "latest").is_err());
         fs::write(work.join("TEL-0001_tube.sc"), b"version two")?;
         let revisions = checkin(&project, &work)?;
-        assert_eq!(revisions[0].id, "A.2");
-        assert!(status(&work)?.iter().all(|(_, changed)| !changed));
+        // Before the first release the check-in overwrites A.1.
+        assert_eq!(revisions[0].id, "A.1");
+        assert_eq!(project.revisions(&part.number)?.len(), 1);
+        let a1 = project.revision_dir(&part.number, "A.1");
+        assert_eq!(fs::read(a1.join("model.sc"))?, b"version two");
+        assert_eq!(project.revision(&part.number, "A.1")?.files[0].sha256, Project::hash_file(a1.join("model.sc"))?);
+        assert!(!project.part_dir(&part.number).join("A.1.new").exists());
+        assert!(!project.part_dir(&part.number).join("A.1.old").exists());
+        let history = crate::core::history::read_history(&project.part_dir(&part.number))?;
+        assert!(history.iter().any(|event| event.comment.contains("overwrote A.1")), "{history:?}");
+        // The workspace is emptied after the check-in.
+        assert!(read_manifest(&work)?.entries.is_empty());
+        assert!(!work.join("TEL-0001_tube.sc").exists());
+        assert!(status(&work)?.is_empty());
         assert!(!project.part_dir(&part.number).join("lock.toml").exists());
+        add_to_workspace(&project, &part.number, &work, "latest")?;
         let baseline = save_baseline(&project, "prototype", &work)?;
-        assert_eq!(baseline.parts[0].revision, "A.2");
+        assert_eq!(baseline.parts[0].revision, "A.1");
         let baseline_workspace = temp.path().join("baseline-workspace");
         checkout(
             &project,
@@ -1443,8 +1659,19 @@ mod tests {
         )?;
         assert_eq!(
             read_manifest(&baseline_workspace)?.entries[0].revision,
-            "A.2"
+            "A.1"
         );
+        // The baseline freezes A.1, so the next check-in makes A.2.
+        let target = project.next_store_target(&part.number)?.unwrap();
+        assert!(!target.overwrite);
+        assert_eq!(target.baselines, vec!["prototype".to_owned()]);
+        remove_from_workspace(&project, &part.number, &baseline_workspace, true)?;
+        checkout(&project, &part.number, &work, "latest")?;
+        fs::write(work.join("TEL-0001_tube.sc"), b"version three")?;
+        let report = checkin_report(&project, &work)?;
+        assert_eq!(report.revisions[0].1.id, "A.2");
+        assert_eq!(report.notes, vec!["TEL-0001 A.1 is in baseline prototype, so it was kept and A.2 was stored".to_owned()]);
+        assert_eq!(fs::read(a1.join("model.sc"))?, b"version two");
         Ok(())
     }
 
@@ -1489,7 +1716,7 @@ mod tests {
             fs::read(project.revision_dir(&number, "B.2").join("model.sc"))?,
             b"edited"
         );
-        assert_eq!(read_manifest(&work)?.entries[0].revision, "B.2");
+        assert!(read_manifest(&work)?.entries.is_empty());
         assert!(!project.part_dir(&number).join("lock.toml").exists());
         assert!(checkin(&project, &work)?.is_empty());
         Ok(())
@@ -1535,13 +1762,120 @@ mod tests {
         checkout(&project, &part.number, &workspace, "latest")?;
         fs::write(workspace.join("TEL-0001_tube.sc"), b"changed")?;
         let checked_in = checkin(&project, &workspace)?;
-        assert_eq!(checked_in[0].id, "A.2");
-        let revision_dir = project.revision_dir(&part.number, "A.2");
+        assert_eq!(checked_in[0].id, "A.1");
+        let revision_dir = project.revision_dir(&part.number, "A.1");
         assert_eq!(
             fs::read(revision_dir.join("model.3mf"))?,
             b"checked-in-mesh"
         );
         assert_eq!(fs::read(revision_dir.join("iso.png"))?, b"checked-in-png");
+        Ok(())
+    }
+
+    #[test]
+    fn checkin_empties_the_workspace_but_keeps_untracked_files() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let cli = temp.path().join("solidcraft-cli");
+        fs::write(
+            &cli,
+            "#!/bin/sh\ncase \"$1\" in run) content=mesh ;; snapshot) content=png ;; esac\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then shift; printf '%s' \"$content\" > \"$1\"; fi; shift; done\n",
+        )?;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755))?;
+        let project = Project::initialize(
+            temp.path().join("project"),
+            ProjectConfig { solidcraft_cli: cli.to_string_lossy().into_owned(), ..ProjectConfig::default() },
+        )?;
+        let source = temp.path().join("part.sc");
+        fs::write(&source, b"initial")?;
+        let part = project.create_part("Tube", PartKind::Part, "TEL-0001_tube", "", &[source])?;
+        let workspace = temp.path().join("workspace");
+        checkout(&project, &part.number, &workspace, "latest")?;
+
+        // A failed check-in (a tracked file is missing) leaves the workspace and the lock alone.
+        let model = workspace.join("TEL-0001_tube.sc");
+        fs::rename(&model, temp.path().join("aside.sc"))?;
+        assert!(checkin(&project, &workspace).is_err());
+        assert_eq!(read_manifest(&workspace)?.entries.len(), 1);
+        assert!(project.lock_owner(&part.number)?.is_some());
+        fs::rename(temp.path().join("aside.sc"), &model)?;
+
+        fs::write(&model, b"changed")?;
+        fs::write(workspace.join("notes.txt"), b"keep me")?;
+        let report = checkin_report(&project, &workspace)?;
+        assert_eq!(report.revisions.len(), 1);
+        assert_eq!(report.cleaned, vec![part.number.clone()]);
+        assert_eq!(report.left_over, vec![PathBuf::from("notes.txt")]);
+        assert!(!model.exists());
+        assert!(!workspace.join("TEL-0001_tube_model.3mf").exists());
+        assert!(!workspace.join("TEL-0001_tube_iso.png").exists());
+        assert!(workspace.join("notes.txt").is_file());
+        assert!(read_manifest(&workspace)?.entries.is_empty());
+        assert!(project.lock_owner(&part.number)?.is_none());
+        // The project kept everything.
+        let stored = project.revision_dir(&part.number, "A.1");
+        assert_eq!(fs::read(stored.join("model.sc"))?, b"changed");
+        assert_eq!(fs::read(stored.join("model.3mf"))?, b"mesh");
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_previews_then_empties_the_workspace() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = Project::initialize(temp.path().join("project"), ProjectConfig::default())?;
+        let tube_source = temp.path().join("tube.sc");
+        fs::write(&tube_source, b"tube")?;
+        let tube = project.create_part("Tube", PartKind::Part, "TEL-0001_tube", "", &[tube_source])?;
+        let bolt_source = temp.path().join("bolt.sc");
+        fs::write(&bolt_source, b"bolt")?;
+        let bolt = project.create_part("Bolt", PartKind::Part, "TEL-0002_bolt", "", &[bolt_source])?;
+        let workspace = temp.path().join("workspace");
+        checkout(&project, &tube.number, &workspace, "latest")?;
+        add_to_workspace(&project, &bolt.number, &workspace, "latest")?;
+        fs::write(workspace.join("TEL-0001_tube.sc"), b"edited, never checked in")?;
+        fs::write(workspace.join("draft.sc"), b"new model")?;
+        fs::create_dir_all(workspace.join("exports"))?;
+        fs::write(workspace.join("exports/old.stl"), b"stl")?;
+        // A link pointing outside the workspace is removed, its target is not touched.
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("keep.txt"), b"keep")?;
+        std::os::unix::fs::symlink(&outside, workspace.join("link"))?;
+
+        let preview = wipe_preview(&project, &workspace)?;
+        assert_eq!(preview.changed, vec![PathBuf::from("TEL-0001_tube.sc")]);
+        assert_eq!(
+            preview.untracked,
+            vec![PathBuf::from("draft.sc"), PathBuf::from("exports/old.stl"), PathBuf::from("link")]
+        );
+        assert_eq!(preview.tracked, 2);
+        assert_eq!(preview.parts, vec![tube.number.clone(), bolt.number.clone()]);
+        // The preview changes nothing.
+        assert!(workspace.join("draft.sc").is_file());
+        assert!(project.lock_owner(&tube.number)?.is_some());
+
+        assert_eq!(wipe_workspace(&project, &workspace)?, preview);
+        assert_eq!(workspace_files(&workspace)?, Vec::<PathBuf>::new());
+        assert!(!workspace.join("exports").exists());
+        assert!(workspace.join(MANIFEST).is_file());
+        assert!(read_manifest(&workspace)?.entries.is_empty());
+        assert!(project.lock_owner(&tube.number)?.is_none());
+        assert!(outside.join("keep.txt").is_file());
+        // The project is unchanged; the edit was discarded.
+        assert_eq!(project.revisions(&tube.number)?.len(), 1);
+        assert_eq!(fs::read(project.revision_dir(&tube.number, "A.1").join("model.sc"))?, b"tube");
+        assert!(wipe_preview(&project, &workspace)?.is_empty());
+
+        // Refused: a folder without a manifest, and a workspace of another project.
+        let plain = temp.path().join("plain");
+        fs::create_dir_all(&plain)?;
+        fs::write(plain.join("file.txt"), b"x")?;
+        assert!(wipe_preview(&project, &plain).is_err());
+        assert!(wipe_workspace(&project, &plain).is_err());
+        assert!(plain.join("file.txt").is_file());
+        let other = Project::initialize(temp.path().join("other"), ProjectConfig::default())?;
+        assert!(wipe_workspace(&other, &workspace).is_err());
         Ok(())
     }
 
@@ -1605,18 +1939,19 @@ mod tests {
         let revisions = checkin(&project, &workspace)?;
         assert_eq!(
             revisions.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            ["A.2", "A.2"]
+            ["A.1", "A.1"]
         );
-        assert_eq!(project.latest_revision(&child.number)?.id, "A.2");
+        // Both are pre-release, so both are overwritten in place and the link keeps its path.
+        assert_eq!(project.latest_revision(&child.number)?.id, "A.1");
+        assert_eq!(project.revisions(&parent.number)?.len(), 1);
         assert_eq!(
-            link_path(&project.revision_dir(&parent.number, "A.2").join("model.sc"))?,
-            "../../TEL-0001/A.2/model.sc"
+            link_path(&project.revision_dir(&parent.number, "A.1").join("model.sc"))?,
+            "../../TEL-0001/A.1/model.sc"
         );
-        assert_eq!(
-            link_path(&workspace.join("TEL-0002_assembly.sc"))?,
-            "TEL-0001_tube.sc"
-        );
-        assert!(status(&workspace)?.iter().all(|(_, changed)| !changed));
+        // Both are cleaned out of the workspace.
+        assert!(!workspace.join("TEL-0002_assembly.sc").exists());
+        assert!(!workspace.join("TEL-0001_tube.sc").exists());
+        assert!(status(&workspace)?.is_empty());
         Ok(())
     }
 
@@ -1676,7 +2011,8 @@ mod tests {
         assert_eq!(assembly.kind, PartKind::Assembly);
         assert_eq!(assembly.file_stem, "TEL-0003_my_scope");
         assert!(!workspace.join("Finder bracket.sc").exists());
-        assert!(workspace.join("TEL-0002_finder_bracket.sc").is_file());
+        // Registered under its new name, then cleaned out with the rest.
+        assert!(!workspace.join("TEL-0002_finder_bracket.sc").exists());
 
         let bom = project.latest_revision("TEL-0003")?.bom;
         assert_eq!(
@@ -1688,10 +2024,8 @@ mod tests {
         let stored = link_paths(&project.revision_dir("TEL-0003", "A.1").join("model.sc"))?;
         assert_eq!(stored["1"], "../../TEL-0001/A.1/model.sc");
         assert_eq!(stored["2"], "../../TEL-0002/A.1/model.sc");
-        let local = link_paths(&workspace.join("TEL-0003_my_scope.sc"))?;
-        assert_eq!(local["2"], "TEL-0002_finder_bracket.sc");
         assert_eq!(project.revisions(&tube.number)?.len(), 1);
-        assert!(status(&workspace)?.iter().all(|(_, changed)| !changed));
+        assert!(status(&workspace)?.is_empty());
         assert!(project.locked_workspaces()?.is_empty());
         Ok(())
     }
@@ -2074,17 +2408,14 @@ mod tests {
                 project_model.display()
             ),
         )?;
-        let revisions = checkin(&project, &workspace)?;
-        assert_eq!(revisions.len(), 1);
-        let manifest = read_manifest(&workspace)?;
-        assert!(manifest.entry(&tube.number).is_some());
-        assert!(workspace.join("TEL-0001_tube.sc").is_file());
+        let report = checkin_report(&project, &workspace)?;
+        assert_eq!(report.revisions.len(), 1);
+        // The linked part was taken into the workspace, and both were cleaned out afterwards.
+        assert_eq!(report.cleaned, vec![assembly.number.clone(), tube.number.clone()]);
+        assert!(read_manifest(&workspace)?.entries.is_empty());
+        assert!(!workspace.join("TEL-0001_tube.sc").exists());
         assert_eq!(
-            link_paths(&workspace.join("TEL-0002_assembly.sc"))?["1"],
-            "TEL-0001_tube.sc"
-        );
-        assert_eq!(
-            link_paths(&project.revision_dir(&assembly.number, "A.2").join("model.sc"))?["1"],
+            link_paths(&project.revision_dir(&assembly.number, "A.1").join("model.sc"))?["1"],
             "../../TEL-0001/A.1/model.sc"
         );
         assert_eq!(project.latest_revision(&assembly.number)?.bom[0].qty, 1);
@@ -2177,6 +2508,9 @@ mod tests {
 
         let revisions = checkin(&project, &workspace)?;
         assert!(revisions.is_empty());
+        // Even a check-in with nothing to store empties the workspace.
+        assert!(read_manifest(&workspace)?.entries.is_empty());
+        checkout(&project, &assembly.number, &workspace, "latest")?;
         write_sc(
             &workspace.join("Cube.sc"),
             r#"{"metadata":{"description":"rounder"}}"#,
@@ -2184,13 +2518,13 @@ mod tests {
         let revisions = checkin(&project, &workspace)?;
         assert_eq!(
             revisions.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            ["A.2", "A.2"]
+            ["A.1", "A.1"]
         );
-        let stored = link_paths(&project.revision_dir(&assembly.number, "A.2").join("model.sc"))?;
+        let stored = link_paths(&project.revision_dir(&assembly.number, "A.1").join("model.sc"))?;
         assert_eq!(stored["1"], "../../TEL-0001/A.1/model.sc");
-        assert_eq!(stored["4"], "../../TEL-0002/A.2/model.sc");
+        assert_eq!(stored["4"], "../../TEL-0002/A.1/model.sc");
         assert_eq!(project.latest_revision(&assembly.number)?.bom, bom);
-        assert!(status(&workspace)?.iter().all(|(_, changed)| !changed));
+        assert!(status(&workspace)?.is_empty());
         Ok(())
     }
 
@@ -2227,7 +2561,7 @@ mod tests {
         let workspace = temp.path().join("workspace");
         let manifest = checkout(&project, &assembly.number, &workspace, "latest")?;
         assert!(manifest.entry("TEL-0001").is_some());
-        assert_eq!(checkin(&project, &workspace)?[0].id, "A.2");
+        assert_eq!(checkin(&project, &workspace)?[0].id, "A.1");
         assert_eq!(
             project.latest_revision(&assembly.number)?.bom[0].number,
             "TEL-0001"

@@ -8,8 +8,8 @@ This document explains the complete design of `rust-edm`, a file-based Engineeri
 
 A single-user desktop application that manages SolidCraft `.sc` CAD files in a folder-based project (no database). It provides:
 
-- **Revision control**: Parts have revisions (`A.1`, `A.2`, … `B.1`, …) with lifecycle states (InWork → Released → Obsolete). Released revisions are immutable (read-only files).
-- **Workspaces**: A flat folder where SolidCraft opens assemblies. Check-out copies files from the project; check-in detects changes by SHA-256 hash and stores them as new revisions.
+- **Revision control**: Parts have revisions (`A.1`, `A.2`, … `B.1`, …) with lifecycle states (InWork → Released → Obsolete). Released revisions are immutable (read-only files). Before a part's first release its in-work revision is overwritten in place (it stays `A.1`); iterations start after the first release.
+- **Workspaces**: A flat folder where SolidCraft opens assemblies. Check-out copies files from the project; check-in detects changes by SHA-256 hash, stores them and then empties the workspace. **Wipe workspace** empties it without storing.
 - **Parts lists (BOM)**: Read automatically from assembly `.sc` files by counting component occurrences.
 - **Automatic previews**: `solidcraft-cli` generates `model.3mf` and `iso.png` when a part is created or checked in.
 - **GUI**: egui/eframe desktop app with ribbon toolbar, part tree, detail tabs, PNG preview, and interactive 3D viewer.
@@ -83,7 +83,7 @@ All types are `serde`-serializable and stored as TOML.
 | `Addendum` | `name`, `sha256`, `added` (RFC3339), `user`, `note` — a file added after the release |
 | `MfgRevision` | `id` (`M1.1`, `M1.2`, `M2.1`), `engineering` (the released engineering revision, e.g. `B.1`), `state`, `created`, `comment`, `files`, `order_items` |
 | `OrderItem` | `supplier`, `order_number`, `standard` (e.g. `DIN 912 M3x8`), `qty`, `url`, `note` |
-| `DocCategory` | `Specification`, `TechnicalDocuments`, `AnalysisReports` (folders `specification`, `technical-documents`, `analysis-reports`; parses folder name, title or `spec`/`tech`/`analysis`) |
+| `DocCategory` | `Specification`, `TechnicalDocuments`, `AnalysisReports`, `Source` (folders `specification`, `technical-documents`, `analysis-reports`, `source`; parses folder name, title or `spec`/`tech`/`analysis`/`src`) |
 | `ProjectDocument` | `name`, `sha256`, `added`, `user`, `note`, `replaced` (list of `ReplacedDocument`: `stored_as`, `sha256`, `replaced`, `user`) |
 | `RevisionState` | `InWork`, `Released`, `Obsolete` |
 | `Baseline` | `name`, `created`, `parts` (list of BaselinePart) |
@@ -191,12 +191,16 @@ All types are `serde`-serializable and stored as TOML.
 - **A.1** is always `InWork`.
 - **Release**: `Project::release(number, revision_id)` — sets state to `Released`, makes files read-only. **Refused for an assembly while any revision below it (any depth) is not released.** `Project::unreleased_children` lists those (children first); `Project::release_with_children` releases them all and then the assembly, and releases nothing if any is checked out or obsolete. The child revision used is the exact folder the stored assembly links to (`../../TEL-0001/A.1/model.sc`, via `Project::bom_revisions`), falling back to the latest revision. The GUI Release button opens a confirmation window listing the unreleased children; CLI: `release … --with-children`.
 - **Revise**: `Project::revise(number, comment)` — only on Released/Obsolete. Creates the next major revision (`B.1`, `C.1`, …). Copies all files from the previous revision. Refused if the current InWork revision isn't released first.
-- **Check-in on InWork**: Creates the next iteration (`A.2`, `A.3`, …). Copies unchanged files from the previous iteration, then overwrites changed ones.
+- **Check-in on InWork**: `Project::next_store_target(number)` decides where it goes (`StoreTarget { id, overwrite, previous, baselines }`):
+  - **Pre-release** (`Project::is_pre_release`: no revision is Released or Obsolete): the latest in-work revision is **overwritten in place** with the same id (`A.1` stays `A.1`). The files are staged in `<id>.new` (previous files + changed ones), then `swap_revision_dir` renames `<id>` to `<id>.old`, `<id>.new` to `<id>` and removes `<id>.old`, so one complete state exists at any time. `revisions()` ignores `*.new`/`*.old` folders, and stale ones are removed by the next store. `created` is kept, the comment and history say "(overwrote A.1)". Assembly links (`../../TEL-0001/A.1/model.sc`) stay valid. History before the first release is only in `history.toml` (with file hashes); the old files are gone.
+  - **Baseline guard**: if a saved baseline names that exact revision (`baselines_naming(number, Some(id))`), the next iteration is created instead and `CheckinReport::notes` says "TEL-0001 A.1 is in baseline X, so it was kept and A.2 was stored".
+  - **After the first release**: the next iteration (`B.1` → `B.2`), copying unchanged files from the previous iteration, then overwriting changed ones.
+  - `update_parents` uses the same rule for pre-release parents. Because an overwritten child keeps its id, a parent also counts as out of date when its link's `file_sha256` (`ScDocument::link_hashes`) differs from the child's model hash; this is only checked for own, pre-release children.
 - **Parent assemblies follow (`Project::update_parents`)**: after a revise (`revise_with_parents`, used by GUI and CLI) or a workspace check-in (`checkin_report`), every assembly whose *latest* revision links to an older revision of a changed part gets a new revision, bottom-up to the top assembly: a Released assembly is revised (`A.1` → `B.1`), an InWork one gets its next iteration. The new `model.sc` links are rewritten to `../../<child>/<latest rev>/model.sc` (exact numbers kept), BOM/hashes/previews are regenerated, comment `Updated to TEL-0006 B.1, …`. Released revisions are never touched, so "Latest released" keeps the old consistent tree. Checked-out assemblies are skipped and reported as `ParentUpdate::problem` (their own check-in updates them). Running it again is a no-op.
 - **Assemblies carry copies of their parts' bodies.** Rewriting a link path alone is not enough: SolidCraft (and `solidcraft-cli run --out x.3mf` / `snapshot`) shows the bodies stored inside the assembly `.sc`. So before previews are made, `Project::reload_linked_parts` runs `solidcraft::update_links` (`component.update_links`, saved next to the model so relative links resolve, then renamed over it). It runs in `update_parents` on the new revision folder and in check-in on the workspace model. Failures only warn (reported in `ParentUpdate::problem`); the model then keeps its old bodies. Because `update_parents` goes children-first, a sub-assembly's refreshed `.sc` is what its parent reloads.
 - **Repair**: `Project::refresh_assemblies(numbers)` / `edm refresh <project> [numbers…]` / GUI Design tab **Update parts** reload and re-preview the latest *in-work* revision of the given assemblies and their sub-assemblies (released ones are never touched). Use it on revisions created before this rule existed.
 
-- **Roll back** (`Project::roll_back`, `roll_back_target`, `roll_back_with_parents`): copies the files and parts list of an older revision (e.g. `C.1`) into a new *InWork* revision. After a Released/Obsolete latest revision it is the next letter (`E` -> `F.1`); while the latest is InWork it is its next iteration (`E.2` -> `E.3`). Nothing is renumbered or changed; refused while the part is locked or when the source is already the latest. `rev.comment` = "Rolled back to C.1: ...", history action `RolledBack`. Assemblies above follow via `update_parents`, as after a revise. GUI: Design tab **Roll back** (also right-click menu and a **Roll back…** button per older revision in the History tab) opens `RollBackDialog`, which can release the new revision right away (`release_tree(.., true)`). CLI: `edm roll-back <project> <number> <revision> [--comment] [--release]`.
+- **Roll back** (`Project::roll_back`, `roll_back_target`, `roll_back_with_parents`): copies the files and parts list of an older revision (e.g. `C.1`) into a new *InWork* revision. After a Released/Obsolete latest revision it is the next letter (`E` -> `F.1`); while the latest is InWork it is its next iteration (`E.2` -> `E.3`). Before the first release it overwrites the latest in-work revision instead (same staging and baseline rule as a check-in; comment "Rolled back to A.1 (overwrote A.2)"). Refused while the part is locked, when the source is already the latest, or when the source's parts list names a part that was deleted (`deleted_numbers`). `rev.comment` = "Rolled back to C.1: ...", history action `RolledBack`. Assemblies above follow via `update_parents`, as after a revise. GUI: Design tab **Roll back** (also right-click menu and a **Roll back…** button per older revision in the History tab) opens `RollBackDialog`, which can release the new revision right away (`release_tree(.., true)`). CLI: `edm roll-back <project> <number> <revision> [--comment] [--release]`.
 
 ### 5.3 Check-out
 
@@ -227,7 +231,17 @@ All types are `serde`-serializable and stored as TOML.
    - Call `Project::checkin_files()` to store the new revision.
    - Update the manifest with the new revision ID and file hashes.
    - Unlock the part.
-5. Returns list of new revisions. Empty list means nothing changed.
+5. `update_parents` for the stored parts.
+6. **Clean-up (always, after a fully successful check-in)**: `drop_entries` (shared with `remove_from_workspace`) deletes every entry's tracked files and the generated `<stem>_model.3mf`/`<stem>_iso.png` (plain file names only, symlinks are not followed), removes the entries from `.edm/workspace.toml` and clears locks held by this workspace. The manifest file and its configuration stay. A failed check-in returns early and cleans nothing. `CheckinReport` has `revisions`, `parents`, `notes` (baseline-forced iterations), `cleaned` (numbers) and `left_over` (untracked files that stayed, from `workspace_files`, which skips `.edm/`). `checkin()` returns the revisions; an empty list means nothing changed (the workspace is emptied anyway). Check out again to keep working; save baselines from a checked-out workspace.
+
+### 5.4a Wipe Workspace
+
+`workspace::wipe_preview(project, workspace)` / `wipe_workspace(project, workspace)` (GUI Design → Workspace **Wipe workspace**, before Check out; CLI `wipe-workspace <project> <folder> [--yes]`):
+
+1. Refused unless the folder has `.edm/workspace.toml` of this project.
+2. `WipePreview { changed, untracked, tracked, parts }`: tracked files with changes never checked in, untracked files (new `.sc` models included, recursive, `.edm/` skipped, symlinks listed as files), the number of tracked files and the parts.
+3. `wipe_workspace` runs `drop_entries` for every entry (unlocks them), deletes the untracked files (a symlink is removed, its target untouched), then removes sub-folders that became empty. `.edm/` stays. Returns what was deleted.
+4. GUI: a confirmation window lists the changed and untracked files (`.sc` marked as SolidCraft models) and says to close SolidCraft first; an empty workspace just gives a message. CLI without `--yes` only prints the list.
 
 ### 5.5 New Assembly
 
@@ -270,10 +284,15 @@ All types are `serde`-serializable and stored as TOML.
 
 `workspace::delete_part(project, number, workspace, discard_changes)`
 
-1. Checks blockers: used by any assembly revision? Listed in any baseline?
+1. Checks blockers: used by any assembly revision? Listed in any baseline? `Project::where_used` ignores replaced in-work iterations of pre-release assemblies (only their latest revision counts, e.g. `A.2` but not `A.1` in projects made before the overwrite rule), so a subassembly removed before the first release can be deleted. After a release every revision counts again.
 2. If the part is in a workspace, removes it from there first (requires `--discard` if there are uncommitted changes).
 3. Moves the part folder to `deleted/<number>_<timestamp>/`.
 4. The number is never reused.
+
+**Delete with contents** (`workspace::delete_tree`, `Project::delete_tree` for Build items without workspaces; GUI checkbox "Also delete the parts and sub-assemblies it contains" in the Delete confirmation of assemblies, Design and Build; CLI `delete --with-contents`, `build delete --with-contents`):
+1. `Project::delete_tree_plan(number)` needs the assembly itself to be deletable, then collects every part below it from the latest revisions (all levels).
+2. A contained part is **kept** when a baseline names it or anything outside the deleted set uses it (`where_used`, so the pre-release rule above applies). Keeping a part can keep the parts below it, unless only deleted parts use them. Kept parts are listed with the reason in the confirmation and the result.
+3. The plan's order is the assembly first, then every part after all deleted assemblies that use it. Each part goes through the normal delete (workspace copies removed, to `deleted/`). Manufacturing locks are checked for all parts first; if a later delete still fails, the error names the parts already deleted (they can be restored from `deleted/`).
 
 ### 5.7 Remove from Workspace
 
@@ -326,10 +345,10 @@ All types are `serde`-serializable and stored as TOML.
 
 ### 5.13 Project Documents (`docs.rs`)
 
-- Specification, Technical Documents and Analysis Reports (`DocCategory`) are plain files in `docs/<category>/`, at project level, without revisions or release.
+- Specification, Technical Documents, Analysis Reports and Source (`DocCategory`) are plain files in `docs/<category>/`, at project level, without revisions or release. **Source** (`docs/source/`) keeps the original CAD files (`.3fz`, `.step`, `.f3d`, …) for a later re-import when the import filters improve; replacing keeps the older copy in `.replaced/`, as in the other categories.
 - `add_documents(project, category, files, note)` copies files in and refuses names that are there already. `replace_document(…, name, file, note)` moves the old file to `.replaced/<stem>_<time>.<ext>`, copies the new one under the document's name and records it in `replaced`. `delete_document` moves the file, its older versions and a `document.toml` to `deleted/docs/<category>/<name>_<time>/`. `documents()` also lists files copied in by hand (note "added outside rust-edm", empty user).
 - Every action is appended to the `[[event]]` log in `docs.toml` (time, user, action added/replaced/deleted, name, sha256, note); `events()` reads it.
-- GUI: on the **Project** ribbon tab the left panel lists the three categories (with counts) instead of the parts, and the centre lists the documents of the chosen one (name, date, user, note, Open, Replace…, Delete; double-click opens). Ribbon group **Documents**: Add (files whose name exists are offered as replacements in `DocumentDialog`), Replace, Delete (confirmation), Open folder. CLI: `doc list|add|replace|delete`.
+- GUI: on the **Project** ribbon tab the left panel lists the four categories (with counts) instead of the parts, and the centre lists the documents of the chosen one (name, date, user, note, Open, an Open folder icon, Replace…, Delete; double-click opens). The category header has **Add…** and **Open folder** (creates `docs/<category>/` when missing), for files without an app linked to their type. Ribbon group **Documents**: Add (files whose name exists are offered as replacements in `DocumentDialog`), Replace, Delete (confirmation), Open folder. CLI: `doc list|add|replace|delete|path` (`doc path <project> <category> [name]` prints the folder).
 
 ### 5.14 Build Area (`build.rs`)
 
@@ -435,7 +454,7 @@ If `solidcraft-cli` is missing or fails, previews are skipped with a warning. Th
 
 Five tabs (`RibbonTab`), each with labelled groups of large icon buttons, following the flow project -> design -> make -> build:
 - **Project**: New, Open, Refresh | Documents (Add, Replace, Delete, Open folder; see 5.13) | Workspace (Set workspace, Configuration, Open folder, Status) | Save baseline | Settings, and the current workspace
-- **Design** (engineering): New part, New assembly, Import STEP | Add files, Add after release, Revise, Roll back, Release, Update parts, Move to Build | Workspace (Check out, Check in, Add to workspace, Remove from workspace; here because parts are only listed on Design/Make) | Other projects (Use from project, Switch release, Sync states) | Delete | Open in SolidCraft
+- **Design** (engineering): New part, New assembly, Import STEP | Add files, Add after release, Revise, Roll back, Release, Update parts, Move to Build | Workspace (Wipe workspace, Check out, Check in, Add to workspace, Remove from workspace; here because parts are only listed on Design/Make) | Other projects (Use from project, Switch release, Sync states) | Delete | Open in SolidCraft
 - **Make** (manufacturing & procuring): New mfg revision, Add files, Order items, Open in PrusaSlicer, Check in, Work folder, Release, Revise, Verify, Mfg release form, Add after release (see 5.12)
 - **Build** (building aids, no release): New part, Import STEP | Add / replace files, Delete | Open in SolidCraft, Regenerate previews, Open folder (see 5.14)
 - **View**: ISO image, Interactive 3D, Reset view (on the Design/Make part or the Build item shown), Export BOM (CSV), Release form, Verify
@@ -470,7 +489,7 @@ Each row has an icon (part/assembly), number, name, revision, quantity, a green 
 - **Move to Build**, **Delete Build item**, **Add/Replace document**, **Delete document**: confirmations with the blockers or what happens.
 - **New assembly**: Checkboxes for each part with quantity input.
 - **Release**: when the assembly has unreleased children, lists them (blocked ones in red) and offers "Release all".
-- **Delete/Remove confirmation**: Shows what will happen, warns about released revisions, explains blockers, has a discard-changes checkbox.
+- **Delete/Remove confirmation**: Shows what will happen, warns about released revisions, explains blockers, has a discard-changes checkbox. For assemblies, an "Also delete the parts and sub-assemblies it contains" checkbox lists the parts deleted and kept (see 5.6). The Build delete confirmation has the same checkbox.
 - **Status**: Lists modified and new files in the workspace.
 - **Baseline**: Name input, saves current workspace revisions.
 
@@ -498,11 +517,11 @@ All commands take the project path as the first argument (except `status` which 
 | `show <project> <number>` | Show part details, category, revisions, BOM, files added after release |
 | `category <project> <number> [value]` | Set the old category tag (e.g. tool, rig); empty clears it |
 | `move-to-build <project> <number>` | Move a part into the Build area (new `TEL-B…` item, part moved to `deleted/`) |
-| `doc list\|add\|replace\|delete <project> <category> … [--note]` | Project documents: `add <files…>`, `replace <name> <file>`, `delete <name>`; category `specification`, `technical-documents`, `analysis-reports` (or `spec`, `tech`, `analysis`) |
+| `doc list\|add\|replace\|delete\|path <project> <category> … [--note]` | Project documents: `add <files…>`, `replace <name> <file>`, `delete <name>`, `path [name]` (prints the folder); category `specification`, `technical-documents`, `analysis-reports`, `source` (or `spec`, `tech`, `analysis`, `src`) |
 | `build list <project>` / `build new <project> <name> <files…> [--kind --description]` | Build items (the area is created with the first item) |
 | `build import <project> <file.step> [--no-merge] [--no-split] [--subassembly <name>]` | STEP import into the Build area |
 | `build add <project> <number> <files…>` / `build remove <project> <number> <file>` | Add or replace files of a Build item / remove one |
-| `build delete <project> <number>` / `build previews <project> <number>` | Delete a Build item (to `build/deleted/`) / make its previews again |
+| `build delete <project> <number> [--with-contents]` / `build previews <project> <number>` | Delete a Build item (to `build/deleted/`; with its contained items) / make its previews again |
 | `addendum <project> <number> <revision> <files…> [--note]` | Add files to a released revision, marked "added after release" |
 | `mfg-new <project> <number> <engineering rev> [--comment]` | Start manufacturing data (M1.1) on a released engineering revision |
 | `mfg-add <project> <number> <files…>` / `mfg-remove <project> <number> <file>` | Files of the in-work manufacturing revision |
@@ -516,7 +535,7 @@ All commands take the project path as the first argument (except `status` which 
 | `checkout <project> <number> <workspace> --config` | Check out a part tree |
 | `add-to-workspace <project> <number> <workspace>` | Add to workspace without locking |
 | `remove-from-workspace <project> <number> <workspace> --discard` | Remove from workspace |
-| `delete <project> <number> --workspace --discard` | Delete a part |
+| `delete <project> <number> --workspace --discard [--with-contents]` | Delete a part; `--with-contents` also deletes the parts an assembly contains (parts used elsewhere or in a baseline stay) |
 | `new-assembly <project> <name> <workspace> --part N:qty` | Create assembly from parts |
 | `import-step <project> <file.step> [--no-merge] [--no-split] [--dry-run] [--subassembly <name>]` | Import a STEP assembly, or only one sub-assembly of it (structure printed first); multi-body parts become a sub-assembly with one part per body unless `--no-split` |
 | `use-from <project> <source project> <number> [--revision B]` | Copy a released tree of another project in and use it |
@@ -525,7 +544,8 @@ All commands take the project path as the first argument (except `status` which 
 | `sync <project>` | Release states of external parts follow their projects; lists newer releases |
 | `where-used <project> <number> [--also <project>…]` | Where-used at all levels, across known projects |
 | `open <project> <number> --config --print` | Open in SolidCraft |
-| `checkin <project> <workspace>` | Check in all changes |
+| `checkin <project> <workspace>` | Check in all changes, then empty the workspace (prints removed parts, untracked leftovers and notes) |
+| `wipe-workspace <project> <workspace> [--yes]` | List what would be deleted; with `--yes` empty the workspace (changes not checked in are lost) |
 | `status <workspace>` | Show file states |
 | `baseline <project> <name> <workspace>` | Save baseline |
 | `preview <project> <number> --revision` | Regenerate previews |
