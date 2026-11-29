@@ -841,6 +841,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "edm-cli"
+version = "0.1.0"
+dependencies = [
+ "rust-edm",
+]
+
+[[package]]
 name = "eframe"
 version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

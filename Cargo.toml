@@ -3,6 +3,22 @@ name = "rust-edm"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+# The only program of this package is the desktop app; it also runs the edm command line when
+# started as `rust-edm edm …` or through a link named edm. The stand-alone `edm` program is the
+# edm-cli package, so that `cargo appimage` makes a single AppImage.
+autobins = false
+
+[[bin]]
+name = "rust-edm"
+path = "src/main.rs"
+
+[workspace]
+members = ["edm-cli"]
+# `cargo build` and `cargo run --bin edm` in the root build both programs.
+default-members = [".", "edm-cli"]
+
+[package.metadata.appimage]
+icon = "assets/app-icon.png"
 
 [dependencies]
 anyhow = "1"

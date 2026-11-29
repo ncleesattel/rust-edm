@@ -22,10 +22,14 @@ A single-user desktop application that manages SolidCraft `.sc` CAD files in a f
 ## 2. Project Structure (Rust Code)
 
 ```
-Cargo.toml                          # Single package, lib + 2 bins
-src/lib.rs                          # `pub mod core;`
-src/main.rs                         # Entry point: runs the egui GUI
-src/bin/edm.rs                      # CLI binary (clap)
+Cargo.toml                          # Workspace root: package rust-edm (lib + bin rust-edm, autobins = false)
+src/lib.rs                          # `pub mod cli; pub mod core;`
+src/main.rs                         # Entry point: runs the egui GUI, or the CLI when argv[1] is `edm` or the
+                                    # program/AppImage was started as `edm` (argv[0] / ARGV0); in an AppImage
+                                    # it first changes back to $OWD
+src/cli.rs                          # The edm CLI (clap): `cli::main()`, `cli::run_with_args(args)`
+edm-cli/                            # Workspace member: bin `edm` that only calls `rust_edm::cli::main()`.
+                                    # Separate so that `cargo appimage` builds one AppImage (rust-edm)
 
 src/core/mod.rs                     # Re-exports model types and Project
 src/core/model.rs                   # Data types (serde): ProjectConfig, Part, Revision, etc.
@@ -499,7 +503,7 @@ Last opened workspace per project is saved in `~/.config/rust-edm/workspaces.tom
 
 ---
 
-## 9. CLI (`src/bin/edm.rs`)
+## 9. CLI (`src/cli.rs`)
 
 All commands take the project path as the first argument (except `status` which takes the workspace).
 
@@ -603,6 +607,12 @@ cargo test
 
 # Run demo (requires solidcraft-cli)
 cargo run --bin edm -- demo /path/to/project
+
+# The GUI binary runs the CLI too (used by the AppImage)
+cargo run --bin rust-edm -- edm list /path/to/project
+
+# One AppImage with GUI + CLI (needs cargo-appimage and appimagetool)
+cargo appimage                      # target/appimage/rust-edm.AppImage; `rust-edm.AppImage edm …` or a link named edm
 ```
 
 ---
@@ -617,7 +627,7 @@ cargo run --bin edm -- demo /path/to/project
 5. Handle the action in `EdmApp::handle_action()`.
 
 ### Add a new CLI command
-1. Add a variant to the `Command` enum in `src/bin/edm.rs`.
+1. Add a variant to the `Command` enum in `src/cli.rs`.
 2. Add a match arm in `run()`.
 
 ### Add a new data field

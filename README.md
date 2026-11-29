@@ -18,7 +18,7 @@ The walkthrough below uses `examples/RC10_ Secondary.step`. The screenshots furt
 
 ![ISO preview of the RC10 secondary mirror assembly, imported from examples/RC10_ Secondary.step](docs/images/rc10-secondary.png)
 
-`RC10_ Secondary.step` is the secondary mirror unit of a 10" RC telescope, exported from Fusion 360 as AP214. It holds **one product with ten solid bodies** and no assembly structure. Rust EDM splits such a multi-body part into a sub-assembly with one part per body. The commands assume `edm` is installed (`cargo install --path .`); otherwise use `cargo run --bin edm --`.
+`RC10_ Secondary.step` is the secondary mirror unit of a 10" RC telescope, exported from Fusion 360 as AP214. It holds **one product with ten solid bodies** and no assembly structure. Rust EDM splits such a multi-body part into a sub-assembly with one part per body. The commands assume `edm` is installed (`cargo install --path edm-cli`); otherwise use `cargo run --bin edm --`, or `rust-edm.AppImage edm` (see [Run it](#run-it)).
 
 ```console
 $ edm init Mirror --name "RC10 Mirror" --prefix RC --digits 4
@@ -260,6 +260,19 @@ cargo run --bin edm -- demo ~/edm/Telescope
 ```
 
 `init` creates an empty project. `demo` fills it with the telescope used in the pictures above, and it needs `solidcraft-cli` on `PATH` (or pass `--solidcraft` to `init`). Part numbers in that demo are `TEL-0001` through `TEL-0008`.
+
+To install the programs, `cargo install --path .` gives `rust-edm` (the window) and `cargo install --path edm-cli` gives `edm`.
+
+The desktop program also runs the command line, when its first argument is `edm` or when it is started under the name `edm`. So one AppImage holds both:
+
+```bash
+cargo appimage                                   # writes target/appimage/rust-edm.AppImage
+./rust-edm.AppImage                              # the window
+./rust-edm.AppImage edm list ~/edm/Telescope     # the command line
+ln -s rust-edm.AppImage edm && ./edm list ~/edm/Telescope
+```
+
+`cargo appimage` needs `cargo install cargo-appimage` and `appimagetool`. The command line lives in the library (`src/cli.rs`). `edm-cli/` is a small package that only builds the stand-alone `edm`, so that `cargo appimage` makes one AppImage, not two.
 
 Settings, in the Project tab, store your name for the history and the release forms, the GPG key, the commands used to launch SolidCraft, PrusaSlicer and FreeCAD, the FreeCAD fallback switch, and the number of STEP import jobs. An empty SolidCraft app command finds the installed SolidCraft each time, so updates are picked up. An empty PrusaSlicer command means `flatpak run com.prusa3d.PrusaSlicer`, and an empty FreeCAD command means `flatpak run --command=FreeCADCmd org.freecad.FreeCAD`.
 

@@ -2,7 +2,7 @@ use std::{path::PathBuf, process};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use rust_edm::core::{
+use crate::core::{
     DocCategory, ParentUpdate, PartKind, Project, ProjectConfig,
     OrderItem, addenda, build, docs,
     demo::create_telescope_demo,
@@ -563,8 +563,21 @@ enum Kind {
     Assembly,
 }
 
-fn main() {
-    if let Err(error) = run() {
+/// Runs the `edm` command line with the process arguments (`edm <command> …`) and exits on error.
+pub fn main() {
+    run_with_args(std::env::args_os());
+}
+
+/// Runs the `edm` command line with `args`. The first item is the program name, as in
+/// `std::env::args_os()`; help and usage always call it `edm`. Exits on error, and on `--help`.
+pub fn run_with_args<I, T>(args: I)
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let args = std::iter::once(std::ffi::OsString::from("edm"))
+        .chain(args.into_iter().skip(1).map(Into::into));
+    if let Err(error) = run(Cli::parse_from(args)) {
         eprintln!("error: {error:#}");
         process::exit(1);
     }
@@ -648,8 +661,8 @@ fn run_build(action: BuildCommand) -> Result<()> {
     Ok(())
 }
 
-fn run() -> Result<()> {
-    match Cli::parse().command {
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
         Command::Init {
             project,
             name,
@@ -765,14 +778,14 @@ fn run() -> Result<()> {
             println!(
                 "freecad_cli {}",
                 if config.freecad_cli.is_empty() {
-                    format!("(default: {})", rust_edm::core::freecad::DEFAULT_FREECAD_CLI)
+                    format!("(default: {})", crate::core::freecad::DEFAULT_FREECAD_CLI)
                 } else {
                     config.freecad_cli.clone()
                 }
             );
             println!(
                 "import_jobs {}{}",
-                rust_edm::core::step_import::import_jobs(config),
+                crate::core::step_import::import_jobs(config),
                 if config.import_jobs == 0 { " (automatic: CPU cores, at most 6)" } else { "" }
             );
         }
@@ -1373,15 +1386,15 @@ fn run() -> Result<()> {
                 for file in &revision.files {
                     let lower = file.name.to_ascii_lowercase();
                     if lower.ends_with(".step") || lower.ends_with(".stp") {
-                        let schema = rust_edm::core::stepfile::step_schema(directory.join(&file.name))
+                        let schema = crate::core::stepfile::step_schema(directory.join(&file.name))
                             .map_or_else(|| "STEP (no schema in the header)".to_owned(), |schema| schema.label());
                         println!("    {}  {schema}", file.name);
                     }
-                    if lower.ends_with(".3mf") && rust_edm::core::freecad::made_by_freecad(directory.join(&file.name)) {
+                    if lower.ends_with(".3mf") && crate::core::freecad::made_by_freecad(directory.join(&file.name)) {
                         println!("    {}  made with FreeCAD (SolidCraft's 3MF export failed)", file.name);
                     }
                     if lower.ends_with(".3mf")
-                        && rust_edm::core::assembly_mesh::assembled_from_parts(directory.join(&file.name))
+                        && crate::core::assembly_mesh::assembled_from_parts(directory.join(&file.name))
                     {
                         println!("    {}  assembled from part meshes (SolidCraft's 3MF export failed)", file.name);
                     }

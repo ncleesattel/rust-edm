@@ -1,0 +1,16 @@
+[package]
+name = "edm-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The edm command line of Rust EDM as a program of its own"
+
+# The edm command line lives in the rust-edm library (rust_edm::cli). It is a separate package so
+# that `cargo appimage` in the root makes one AppImage, rust-edm, which runs the command line too
+# (`rust-edm.AppImage edm …`).
+[[bin]]
+name = "edm"
+path = "src/main.rs"
+
+[dependencies]
+rust-edm = { path = ".." }
