@@ -272,6 +272,8 @@ cargo appimage                                   # writes target/appimage/rust-e
 ln -s rust-edm.AppImage edm && ./edm list ~/edm/Telescope
 ```
 
+`scripts/appimage.sh` runs `cargo appimage` and renames the result to `target/appimage/rust-edm-<version>-<arch>.AppImage` (for example `rust-edm-0.1.0-x86_64.AppImage`), taking the version from `Cargo.toml`. Extra arguments go on to `cargo appimage`.
+
 `cargo appimage` needs `cargo install cargo-appimage` and `appimagetool`. The command line lives in the library (`src/cli.rs`). `edm-cli/` is a small package that only builds the stand-alone `edm`, so that `cargo appimage` makes one AppImage, not two.
 
 Settings, in the Project tab, store your name for the history and the release forms, the GPG key, the commands used to launch SolidCraft, PrusaSlicer and FreeCAD, the FreeCAD fallback switch, and the number of STEP import jobs. An empty SolidCraft app command finds the installed SolidCraft each time, so updates are picked up. An empty PrusaSlicer command means `flatpak run com.prusa3d.PrusaSlicer`, and an empty FreeCAD command means `flatpak run --command=FreeCADCmd org.freecad.FreeCAD`.
