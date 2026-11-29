@@ -18,7 +18,7 @@ The walkthrough below uses `examples/RC10_ Secondary.step`. The screenshots furt
 
 ![ISO preview of the RC10 secondary mirror assembly, imported from examples/RC10_ Secondary.step](docs/images/rc10-secondary.png)
 
-`RC10_ Secondary.step` is the secondary mirror unit of a 10" RC telescope, exported from Fusion 360 as AP214. It holds **one product with ten solid bodies** and no assembly structure. Rust EDM splits such a multi-body part into a sub-assembly with one part per body. The commands assume `edm` is installed (`cargo install --path edm-cli`); otherwise use `cargo run --bin edm --`, or `rust-edm.AppImage edm` (see [Run it](#run-it)).
+`RC10_ Secondary.step` is the secondary mirror unit of a 10" RC telescope, exported from Fusion 360 as AP214. It holds **one product with ten solid bodies** and no assembly structure. Rust EDM splits such a multi-body part into a sub-assembly with one part per body. The commands assume `edm` is installed (`cargo install --path edm-cli`, or a link named `edm` to `rust-edm`); otherwise use `rust-edm edm`, `cargo run --bin edm --` or the AppImage with `edm` as its first argument (see [Run it](#run-it)).
 
 ```console
 $ edm init Mirror --name "RC10 Mirror" --prefix RC --digits 4
@@ -242,17 +242,16 @@ Import STEP reads the assembly structure and creates a part for each distinct co
 
 ## Run it
 
-```bash
-cargo run
-```
-
-That opens the window. To open a project immediately:
+There is one program, `rust-edm`. Started normally it opens the window. It runs the `edm` command line instead when its first argument is `edm`, or when it is started under the name `edm` (for example through a link).
 
 ```bash
-EDM_PROJECT=~/edm/Telescope cargo run
+cargo run                                        # the window
+EDM_PROJECT=~/edm/Telescope cargo run            # the window, with a project open
+cargo run -- edm list ~/edm/Telescope            # the command line, through rust-edm
+cargo run --bin edm -- list ~/edm/Telescope      # the same, through the stand-alone edm
 ```
 
-The command-line tool is the `edm` binary:
+To create the demo project:
 
 ```bash
 cargo run --bin edm -- init ~/edm/Telescope --name Telescope --prefix TEL --digits 4
@@ -261,28 +260,44 @@ cargo run --bin edm -- demo ~/edm/Telescope
 
 `init` creates an empty project. `demo` fills it with the telescope used in the pictures above, and it needs `solidcraft-cli` on `PATH` (or pass `--solidcraft` to `init`). Part numbers in that demo are `TEL-0001` through `TEL-0008`.
 
-To install the programs, `cargo install --path .` gives `rust-edm` (the window) and `cargo install --path edm-cli` gives `edm`.
-
-The desktop program also runs the command line, when its first argument is `edm` or when it is started under the name `edm`. So one AppImage holds both:
+### Install
 
 ```bash
-cargo appimage                                   # writes target/appimage/rust-edm.AppImage
-./rust-edm.AppImage                              # the window
-./rust-edm.AppImage edm list ~/edm/Telescope     # the command line
-ln -s rust-edm.AppImage edm && ./edm list ~/edm/Telescope
+cargo install --path .          # rust-edm: the window, and `rust-edm edm …`
+cargo install --path edm-cli    # edm: the command line on its own (optional)
 ```
 
-`scripts/appimage.sh` runs `cargo appimage` and renames the result to `target/appimage/rust-edm-<version>-<arch>.AppImage` (for example `rust-edm-0.1.0-x86_64.AppImage`), taking the version from `Cargo.toml`. Extra arguments go on to `cargo appimage`.
+Instead of installing `edm`, a link works too: `ln -s "$(which rust-edm)" ~/.local/bin/edm`.
 
-`cargo appimage` needs `cargo install cargo-appimage` and `appimagetool`. The command line lives in the library (`src/cli.rs`). `edm-cli/` is a small package that only builds the stand-alone `edm`, so that `cargo appimage` makes one AppImage, not two.
+### AppImage
+
+A single AppImage holds both the window and the command line:
+
+```bash
+scripts/appimage.sh             # target/appimage/rust-edm-0.1.0-x86_64.AppImage
+./rust-edm-0.1.0-x86_64.AppImage                              # the window
+./rust-edm-0.1.0-x86_64.AppImage edm list ~/edm/Telescope     # the command line
+ln -s rust-edm-0.1.0-x86_64.AppImage edm && ./edm list ~/edm/Telescope
+```
+
+`scripts/appimage.sh` runs `cargo appimage` and renames `target/appimage/rust-edm.AppImage` to `rust-edm-<version>-<arch>.AppImage`, taking the version from `Cargo.toml`. Extra arguments go on to `cargo appimage`. Both need `cargo install cargo-appimage` and `appimagetool`. Relative project paths work from the folder you start the AppImage in.
+
+### Settings and examples
 
 Settings, in the Project tab, store your name for the history and the release forms, the GPG key, the commands used to launch SolidCraft, PrusaSlicer and FreeCAD, the FreeCAD fallback switch, and the number of STEP import jobs. An empty SolidCraft app command finds the installed SolidCraft each time, so updates are picked up. An empty PrusaSlicer command means `flatpak run com.prusa3d.PrusaSlicer`, and an empty FreeCAD command means `flatpak run --command=FreeCADCmd org.freecad.FreeCAD`.
 
 The `examples/` folder holds STEP files for trying the import: `RC10_ Secondary.step`, `Blendrohr.step` and `Basisplatte_Fuellung.step` are multi-body parts, and `Spiegelhalter_Spiegel_Assy.step` is an assembly.
 
+### Code layout
+
+- `src/main.rs`: the `rust-edm` program. It decides between the window (`src/gui/`) and the command line.
+- `src/cli.rs`: the `edm` command line, part of the library.
+- `src/core/`: projects, revisions, workspaces, STEP import, releases.
+- `edm-cli/`: a small package that only builds the stand-alone `edm`. It is separate so that `cargo appimage` makes one AppImage, not two.
+
 ## Command line
 
-`edm --help` lists every command. The ones that follow the pictures:
+`edm --help` lists every command. With only the AppImage, use `./rust-edm-0.1.0-x86_64.AppImage edm --help`, or a link named `edm` to it (see [AppImage](#appimage)). `rust-edm --help` without `edm` would just open the window. The ones that follow the pictures:
 
 | Command | What it does |
 | --- | --- |
@@ -309,7 +324,7 @@ The `examples/` folder holds STEP files for trying the import: `RC10_ Secondary.
 | `settings` | Tool commands, GPG key, FreeCAD fallback, import jobs |
 | `verify` | Check a release against its manifest and signature |
 
-Paths and flags are in `edm <command> --help`. The project folder is the first argument of almost every command.
+Paths and flags are in `edm <command> --help` (`<AppImage> edm <command> --help` with the AppImage). The project folder is the first argument of almost every command.
 
 ## Limits
 
